@@ -124,6 +124,7 @@ def main():
             parser.error("Emuella checkout must be clean and at the exact requested revision")
         command += ["--config", 'patch."https://github.com/emuella/emuella-j2k".emuella-j2k.path=' + json.dumps(str(source / "crates/emuella-j2k"))]
         command += ["--config", 'patch."https://github.com/emuella/emuella-j2k".emuella-j2k-codestream.path=' + json.dumps(str(source / "crates/emuella-j2k-codestream"))]
+        command += ["--config", 'patch."https://github.com/emuella/emuella-j2k".emuella-j2k-core.path=' + json.dumps(str(source / "crates/emuella-j2k-core"))]
     elif args.emuella_revision != PIN:
         parser.error("custom revision requires --emuella-source")
     external = [Path(shutil.which(name) or parser.error(name + " is required")).resolve() for name in ["ojph_compress", "ojph_expand"]]

@@ -415,6 +415,43 @@ fn workspace_window_sequence(
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+/// The routes the codec reports, through its core diagnostic entry points, for
+/// the case's headline call and, for a windowed access, for the first window
+/// of its sequence. Outside timing; the routed headline output must match the
+/// recorded digest. A non-default access reports no route of its own: these
+/// name the route of the equivalent headline or window `decode_partial`.
+fn routes(
+    stream: &[u8],
+    c: &Case,
+    window: Option<u32>,
+    digest: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let (image, route) = if c.output.region.is_some() || c.output.reduction != 0 {
+        emuella_j2k_core::decode_partial_with_route(stream, &partial(c))
+    } else {
+        emuella_j2k_core::decode_with_route(stream, &full_options())
+    }
+    .map_err(error)?;
+    if sha256(&pixels(image, &c.output.image)?) != digest {
+        return Err("routed headline output differs from the recorded digest".into());
+    }
+    let mut observed = serde_json::Map::new();
+    observed.insert("headline_route".into(), serde_json::json!(route.name()));
+    if let Some(window) = window {
+        let first = *windows(c, window)?
+            .first()
+            .ok_or("window sequence is empty")?;
+        let (_, route) = emuella_j2k_core::decode_partial_with_route(
+            stream,
+            &codec::PartialDecodeOptions::default()
+                .with_region(Some(first))
+                .with_target_layout(codec::ComponentLayout::Interleaved),
+        )
+        .map_err(error)?;
+        observed.insert("first_window_route".into(), serde_json::json!(route.name()));
+    }
+    Ok(observed)
+}
 fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
     if export.is_some()
         && (r.case.operation != Operation::Encode
@@ -496,10 +533,18 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             return Err("input coding family differs from requested coding".into());
         }
     }
-    let pool = rayon::ThreadPoolBuilder::new()
+    // Each batch is a fresh process with one request. The process-global pool
+    // carries the thread budget and this ordinary thread issues every codec
+    // call, so the codec's parallel paths are not behind a nested-pool guard.
+    rayon::ThreadPoolBuilder::new()
         .num_threads(usize::from(c.threads))
-        .build()
+        .build_global()
         .map_err(|e| e.to_string())?;
+    let execution_context = serde_json::json!({
+        "kind": "direct_global",
+        "global_threads": rayon::current_num_threads(),
+        "caller_in_rayon_pool": rayon::current_thread_index().is_some(),
+    });
     let info = codec::ImageInfo::new(
         c.image.width,
         c.image.height,
@@ -560,7 +605,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         .map_err(error)
     };
     let mut digests = vec![];
-    let mut result = pool.install(|| {
+    let mut result = {
         if c.operation == Operation::Encode {
             run_samples(r, encode, |stream| {
                 let len = stream.len() as u64;
@@ -607,7 +652,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                 _ => Err("windowed access lacks its window".into()),
             }
         }
-    })?;
+    }?;
     // Peak RSS was observed above; the headline cross-check below is outside it.
     let decode_output = if c.operation == Operation::Decode {
         let Some(digest) = digests.first().cloned() else {
@@ -617,7 +662,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             return Err("decoded output changed between samples".into());
         }
         let headline_verified = access != Access::Decode;
-        if headline_verified && sha256(&pool.install(|| decode(&input, c))?) != digest {
+        if headline_verified && sha256(&decode(&input, c)?) != digest {
             return Err(format!(
                 "{} output differs from headline decode",
                 access.name()
@@ -634,12 +679,17 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     };
     if r.diagnostic {
         let stream = if c.operation == Operation::Encode {
-            pool.install(encode)?
+            encode()?
         } else {
             input
         };
+        if let Some(record) = &decode_output {
+            let digest = record["sha256"].as_str().ok_or("missing decode digest")?;
+            let observed = routes(&stream, c, window, digest)?;
+            result.diagnostics.extend(observed);
+        }
         let started = Instant::now();
-        match pool.install(|| codec::prepare_part1_decode(&stream, &partial(c))) {
+        match codec::prepare_part1_decode(&stream, &partial(c)) {
             Ok(plan) => {
                 result.diagnostics.insert(
                     "preparation_ns".into(),
@@ -663,14 +713,12 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                 };
                 let mut workspace = codec::Part1DecodeWorkspace::new();
                 let started = Instant::now();
-                let counters = pool.install(|| {
-                    codec::execute_prepared_part1_decode(
-                        &plan,
-                        &mut target,
-                        &mut workspace,
-                        &codec::Part1ExecutionOptions::default().with_collect_work_counters(true),
-                    )
-                });
+                let counters = codec::execute_prepared_part1_decode(
+                    &plan,
+                    &mut target,
+                    &mut workspace,
+                    &codec::Part1ExecutionOptions::default().with_collect_work_counters(true),
+                );
                 let execution_ns = started.elapsed().as_nanos() as u64;
                 match counters {
                     Ok(work) => {
@@ -682,7 +730,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                             },
                             &c.output.image,
                         )?;
-                        if diagnostic_pixels != pool.install(|| decode(&stream, c))? {
+                        if diagnostic_pixels != decode(&stream, c)? {
                             return Err(
                                 "diagnostic prepared output differs from headline decode".into()
                             );
@@ -745,6 +793,9 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     if let Some(value) = decode_output {
         result.diagnostics.insert("decode_output".into(), value);
     }
+    result
+        .diagnostics
+        .insert("execution_context".into(), execution_context);
     Ok(result)
 }
 fn main() {

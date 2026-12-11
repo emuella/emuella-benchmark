@@ -88,7 +88,9 @@ declaration and its digests, and `experiment.json` before the first worker
 process, with each endpoint in the shape the harness records (omitted optional
 fields filled with their defaults). It then runs the harness and, at the
 window's end or on SIGTERM, stops the harness and kills every worker process
-group it started. `result.json` carries the comparison and the receipts
+group it started. SIGTERM is held while that stop runs, so a second SIGTERM
+cannot interrupt it and leave the harness stopped with its groups alive; one
+arriving then ends the runner with status 143 once every group is killed. `result.json` carries the comparison and the receipts
 in the workspace helper's evidence shape: `frozen_register`,
 `fixed_pair_design` (the retained runs are exactly the frozen AB/BA sequence)
 and `bit_identity` per endpoint, from the `diagnostics.decode_output` digest of

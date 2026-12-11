@@ -52,7 +52,7 @@ def build(source, output, sampling=False, execution_diagnostics=False, allocatio
                '--bin', 'classic-compare-worker', '--features', 'classic-parallel-diagnostics,emuella-j2k-codestream/classic-execution-diagnostics' if parallel_diagnostics else 'classic-encode-sampling' if sampling else ('classic-execution-diagnostics,emuella-j2k-codestream/classic-execution-diagnostics' if execution_diagnostics else ('classic-allocation-diagnostics' if allocation_diagnostics else 'classic-compare')), '--target-dir', str(output / 'target'), '--message-format=json', '-vv']
     if forward53_diagnostics:
         command[command.index('--features') + 1] = 'forward53-diagnostics,emuella-j2k-codestream/classic-execution-diagnostics'
-    for package in ('emuella-j2k', 'emuella-j2k-codestream'):
+    for package in ('emuella-j2k', 'emuella-j2k-codestream', 'emuella-j2k-core'):
         command += ['--config', 'patch."https://github.com/emuella/emuella-j2k".' + package + '.path=' + json.dumps(str(source / 'crates' / package))]
     env = dict(os.environ)
     configs = build_support.cargo_config_files(snapshot, env)

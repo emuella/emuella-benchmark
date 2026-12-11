@@ -127,6 +127,9 @@ class Terminated(Exception):
 
 
 def terminate(signum, frame):
+    # Hold any further SIGTERM from here, so none can interrupt the stop that
+    # follows before `stop_tree` masks it; the runner then exits with 143.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     raise Terminated
 
 
@@ -149,27 +152,36 @@ def stop_tree(process):
     The harness starts each worker in its own process group, so killing the
     harness group alone would leave an in-flight worker running. The harness
     group is stopped first so it cannot start another worker meanwhile.
+    SIGTERM is held until every group is killed and the harness reaped, so a
+    second SIGTERM cannot leave the harness stopped with its groups alive; a
+    held SIGTERM is delivered once the stop completes.
     """
-    os.killpg(process.pid, signal.SIGSTOP)
-    table = process_table()
-    groups, frontier = {process.pid}, [process.pid]
-    while frontier:
-        parent = frontier.pop()
-        for pid, (ppid, group) in table.items():
-            if ppid == parent:
-                groups.add(group)
-                frontier.append(pid)
-    for group in groups:
-        try:
-            os.killpg(group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    process.wait()
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        os.killpg(process.pid, signal.SIGSTOP)
+        table = process_table()
+        groups, frontier = {process.pid}, [process.pid]
+        while frontier:
+            parent = frontier.pop()
+            for pid, (ppid, group) in table.items():
+                if ppid == parent:
+                    groups.add(group)
+                    frontier.append(pid)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def invoke(command, log, seconds):
     """Run the harness under a deadline; stop its whole tree at the deadline or on SIGTERM."""
+    original = signal.pthread_sigmask(signal.SIG_BLOCK, set())
     previous = signal.signal(signal.SIGTERM, terminate)
+    stopping = False
     try:
         with open(log, "x") as output:
             process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
@@ -180,10 +192,18 @@ def invoke(command, log, seconds):
                 stop_tree(process)
                 return None
             except Terminated:
+                stopping = True
                 stop_tree(process)
                 raise SystemExit(128 + signal.SIGTERM)
+    except Terminated:
+        # A SIGTERM held while the deadline stopped the harness.
+        stopping = True
+        raise SystemExit(128 + signal.SIGTERM)
     finally:
         signal.signal(signal.SIGTERM, previous)
+        # A terminating runner keeps any later SIGTERM held until it exits.
+        if not stopping:
+            signal.pthread_sigmask(signal.SIG_SETMASK, original)
 
 
 def run(benchmark, declaration, baseline, candidate, output):

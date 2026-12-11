@@ -96,7 +96,8 @@ jobs:
           python3 scripts/run-nextest.py workers-classic-ci --manifest-path workers/Cargo.toml --features classic-compare \
             --test classic_compare authored_existing_reference_preflight_uses_encode_without_changing_stream \
             --config "patch.\"https://github.com/emuella/emuella-j2k\".emuella-j2k.path=\"$PWD/codec/crates/emuella-j2k\"" \
-            --config "patch.\"https://github.com/emuella/emuella-j2k\".emuella-j2k-codestream.path=\"$PWD/codec/crates/emuella-j2k-codestream\""
+            --config "patch.\"https://github.com/emuella/emuella-j2k\".emuella-j2k-codestream.path=\"$PWD/codec/crates/emuella-j2k-codestream\"" \
+            --config "patch.\"https://github.com/emuella/emuella-j2k\".emuella-j2k-core.path=\"$PWD/codec/crates/emuella-j2k-core\""
       - name: Retain worker test reports
         if: always()
         uses: actions/upload-artifact@v4

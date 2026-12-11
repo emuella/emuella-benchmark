@@ -318,6 +318,48 @@ class Execution(unittest.TestCase):
         self.assertEqual(runner.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertGone(int(marker.read_text()))
 
+    def interrupted_stop(self, seconds):
+        """Run `invoke` with a SIGTERM sent to the runner while it stops the tree."""
+        child_marker, harness_marker = self.root / 'child.pid', self.root / 'harness.pid'
+        harness = self.harness(
+            'import os, subprocess, sys, time\n'
+            f'open({str(harness_marker)!r}, "w").write(str(os.getpid()))\n'
+            'child = subprocess.Popen(["sleep", "30"], process_group=0)\n'
+            f'open({str(child_marker)!r}, "w").write(str(child.pid))\n'
+            'time.sleep(30)')
+        runner = subprocess.Popen([sys.executable, '-c', (
+            'import importlib.util, os, signal, sys\n'
+            f'spec = importlib.util.spec_from_file_location("fp", {str(SPEC.origin)!r})\n'
+            'fp = importlib.util.module_from_spec(spec); spec.loader.exec_module(fp)\n'
+            'table = fp.process_table\n'
+            'def interrupted():\n'
+            '    os.kill(os.getpid(), signal.SIGTERM)\n'
+            '    return table()\n'
+            'fp.process_table = interrupted\n'
+            f'fp.invoke([{str(harness)!r}], {str(self.root / "log")!r}, {seconds})')])
+        return runner, child_marker, harness_marker
+
+    def wait_for(self, *markers):
+        for _ in range(200):
+            if all(m.exists() and m.read_text() for m in markers):
+                return
+            time.sleep(0.05)
+        self.fail('authored harness did not start')
+
+    def test_sigterm_during_the_deadline_stop_still_kills_every_group(self):
+        runner, child, harness = self.interrupted_stop(2)
+        self.assertEqual(runner.wait(timeout=20), 128 + signal.SIGTERM)
+        self.assertGone(int(child.read_text()))
+        self.assertGone(int(harness.read_text()))
+
+    def test_second_sigterm_during_the_stop_still_kills_every_group(self):
+        runner, child, harness = self.interrupted_stop(60)
+        self.wait_for(child, harness)
+        runner.send_signal(signal.SIGTERM)
+        self.assertEqual(runner.wait(timeout=20), 128 + signal.SIGTERM)
+        self.assertGone(int(child.read_text()))
+        self.assertGone(int(harness.read_text()))
+
     def test_admission_refusal_starts_nothing(self):
         protocol = declaration()
         protocol['timeout_ms'] = 3_600_000
