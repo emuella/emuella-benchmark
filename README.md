@@ -72,6 +72,7 @@ pixel payloads or secrets.
 [Finite entropy result](docs/classic-entropy-hot-loop-results.md) records the rejected decoder decision-path variants and retained independent oracle.
 [Retained D2 confirmation](docs/mq-d2-incremental-confirmation-results.md) records its fresh not-selected outcome under the incremental policy.
 [Engine-route discovery gap probe](docs/engine-route-gap-probe.md) compares routed decodes with the forced general path on realistic inputs; discovery evidence only.
+[Engine-route retirement register](docs/engine-route-retirement.md) freezes the prepared-family confirmation endpoints under decision 0007; a protocol declaration with no observation.
 [RarePlanes calibration](docs/rareplanes-calibration.md) describes the bounded
 full-location real-scene probe.
 

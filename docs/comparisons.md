@@ -76,28 +76,49 @@ its endpoint register (one benchmark case per endpoint), the per-process
   endpoint the 99% upper bound must be at most +5%, the candidate's peak RSS at
   most 110% of the baseline's (integer arithmetic) with RSS observed in all 20
   fresh processes per side, and the outputs bit-identical. The observation
-  window is at most two hours.
+  window is at most two hours. An endpoint whose comparison is `inconclusive`
+  with an undefined relative interval (its noise interval reaches zero) does
+  not meet the time rule, so the attempt is `ineligible` and counts as a failed
+  attempt; the thresholds are unchanged. Peak RSS is the batch process's
+  `VmHWM`, which includes the loaded reference and verification buffers
+  ([workers](workers.md#measurement-and-diagnostics)).
 - `fixed-pair-discovery/v1`: 5 to 1000 declared pairs, receipts and comparison
   without acceptance, within a one-hour window.
 
 Every design is one sample per fresh process with no warm-up, AB/BA by pair, and
 no extra rounds, replacement or outlier removal. The runner refuses a declaration
-whose worst case, `timeout_ms` for both sides of every pair and endpoint, exceeds
-its window, before anything starts. It writes `register.json`, with the
+whose worst case exceeds its window, before anything starts. The worst case is
+`timeout_ms` plus a 100 ms harness margin for each process (both sides of every
+pair and endpoint), plus a 60 s margin for the session: the harness's own
+request, spawn, polling and record work, and its identity, asset-digest, run
+record and comparison work, lie outside every worker's timeout. It writes `register.json`, with the
 declaration and its digests, and `experiment.json` before the first worker
 process, with each endpoint in the shape the harness records (omitted optional
 fields filled with their defaults). It then runs the harness and, at the
 window's end or on SIGTERM, stops the harness and kills every worker process
-group it started. SIGTERM is held while that stop runs, so a second SIGTERM
+group it started. It also measures the output directory every second and stops
+the harness the same way once the evidence exceeds the 2 GiB session cap.
+SIGTERM is held while that stop runs, so a second SIGTERM
 cannot interrupt it and leave the harness stopped with its groups alive; one
 arriving then ends the runner with status 143 once every group is killed. `result.json` carries the comparison and the receipts
 in the workspace helper's evidence shape: `frozen_register`,
 `fixed_pair_design` (the retained runs are exactly the frozen AB/BA sequence)
 and `bit_identity` per endpoint, from the `diagnostics.decode_output` digest of
 every batch on both sides. An endpoint without a digest in every batch has no
-receipt. The disposition is `eligible_for_review`, `ineligible`, `blocked`
-(missing or invalid evidence, expired window, evidence over 2 GiB) or
-`diagnostic`. `baseline_main_before_retirement`, the retirement test and review
+receipt. `incomplete_batches` counts, per side and endpoint, each harness status
+other than `ok`, and the reasons name a timed-out side apart from a side whose
+batches failed, crashed or were otherwise invalid. The disposition is
+`eligible_for_review`, `ineligible`, `blocked` (missing or invalid evidence,
+incomplete batches, expired window, evidence over 2 GiB during or after the run)
+or `diagnostic`. `baseline_main_before_retirement`, the retirement test and review
 remain the caller's. `scripts/fixed_pair.py assess OUT` re-derives the result
 from a retained directory. The closed classic forward-5/3 wrappers keep their
 own schemas.
+
+`scripts/retirement_register.py` binds a committed frozen register to one
+testdata artefacts root. The committed declaration names each asset by its
+store-relative path, so it carries no machine path. `declare --testdata ROOT
+OUT` refuses any store file whose SHA-256 differs from the frozen identity and
+writes the runnable declaration; `verify OUT` checks that a retained run froze
+exactly the committed register. The
+[engine-route retirement register](engine-route-retirement.md) is the first.

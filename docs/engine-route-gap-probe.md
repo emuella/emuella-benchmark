@@ -28,7 +28,8 @@ from `spacenet-psrgb16-v1`. The lossy Vegas cases check a 60 dB PSNR floor,
 against the 16-bit peak, against the prepared source. The data are 11-bit, so
 an all-zero decode would score only about 43 dB. The floor makes no quality
 claim; the guard between the builds is the bit-identity receipt. Five fixed pairs and a 25-second batch timeout bound the worst
-case at 3,500 seconds, inside the one-hour discovery window.
+case at 3,574 seconds with the runner's harness margin, inside the one-hour
+discovery window.
 
 The baseline workers are built from codec `main`. The probe workers are built
 from a local, unpublished commit on the same revision. Its dispatch sends to
