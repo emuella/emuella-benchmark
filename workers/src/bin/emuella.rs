@@ -243,15 +243,9 @@ fn output_buffer(c: &Case) -> Result<Vec<u8>> {
 /// Caller storage for `decode_into`, written before timing so that first-touch
 /// page faults fall outside the timed call.
 fn touched_output_buffer(c: &Case) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    output.resize(
-        c.output
-            .image
-            .byte_count()
-            .ok_or("output byte count overflows")?,
-        0_u8,
-    );
-    std::hint::black_box(&mut output);
+    // `black_box` hides the zeroed allocation, so the fill is a real write.
+    let mut output = std::hint::black_box(output_buffer(c)?);
+    output.fill(0);
     Ok(output)
 }
 fn expected_format(spec: &ImageSpec) -> codec::SampleFormat {
