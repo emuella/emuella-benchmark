@@ -54,8 +54,10 @@ See the [systemd v261 implementation](https://github.com/systemd/systemd/blob/v2
 
 ### systemd 262 admission
 
-The reserved host moved from systemd 261.1 to 262 after the last verified lease.
-Admitting 262 rests on read-only observations of that host, not on a live lease:
+The reserved host moved from systemd 261.1 to 262 after the last verified lease,
+in the same update that moved its kernel from 7.1.3 to 7.2.7 and Python from
+3.14.6 to 3.14.7. Admitting 262 rests on read-only observations of that host,
+not on a live lease:
 
 - `systemctl --version` reports `systemd 262 (262-1-arch)`; the helper reads the
   release number from that first line.
@@ -82,8 +84,12 @@ Admitting 262 rests on read-only observations of that host, not on a live lease:
   unchanged. systemd 262 adds a `workers` subgroup under `systemd-udevd.service`;
   balanced admission walks every descendant and checks it like any other.
 
-A first live 262 lease remains the proof of privileged setup and restoration.
-Retain its receipts before relying on it, as for the first 261 execution.
+A first live 262 lease, which is also the first on kernel 7.2.7, remains the
+proof of privileged setup and restoration. In particular, whether systemd 262
+returns the root controllers to their original set after collecting the unit,
+and how kernel 7.2.7 handles the exclusive-mask and partition writes, are
+unobserved. Both are checked and fail closed. Retain that lease's receipts before
+relying on it, as for the first 261 execution.
 
 The ordinary-user controller starts inside this service. Only the service-root,
 controller and worker `cgroup.procs` files are delegated to that user; the host
@@ -476,12 +482,16 @@ test ! -e /var/lib/emuella-measurement/leases/LEASE-UUID && \
 systemctl show -p LoadState --value emuella-measurement-reservation-LEASE-UUID.service
 ls -d /sys/fs/cgroup/emuella-measurement-reservation-*.service 2>/dev/null || echo 'no reservation cgroup'
 /usr/bin/python3 -I /usr/local/libexec/emuella-measurement/measurement_reservation.py inspect
+/usr/bin/python3 -I /absolute/reviewed-checkout/scripts/measurement_reservation.py inspect
 ```
 
 The record's `installation` must name the installed manifest and policy
 digests as its `package_sha256` and `policy_sha256`, `LoadState` must
-be `not-found`, and `inspect` must pass, or fail only on the cause that refused
-the start (such as the systemd release, before a reviewed repair is installed).
+be `not-found`, and the installed `inspect` must pass, or fail only on the cause
+that refused the start (such as the systemd release, before a reviewed repair is
+installed). In that case the reviewed revision's unprivileged `inspect` must
+pass, and its snapshot should equal the last verified lease's `before` snapshot
+in that lease's `journal.json`.
 Without a lease directory there is no journal, helper copy, unit or host write
 to restore. If the lease directory exists, the record is not orphaned: recover
 that lease through `stop` and `verify`, or under the journal, never by this
