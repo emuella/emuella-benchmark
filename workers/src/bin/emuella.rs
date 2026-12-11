@@ -39,9 +39,12 @@ fn partial(c: &Case) -> codec::PartialDecodeOptions {
         })
 }
 fn full_options() -> codec::DecodeOptions {
+    options_for(codec::ComponentLayout::Interleaved)
+}
+fn options_for(layout: codec::ComponentLayout) -> codec::DecodeOptions {
     codec::DecodeOptions::default()
         .with_mode(codec::DecodeMode::Components)
-        .with_target_layout(codec::ComponentLayout::Interleaved)
+        .with_target_layout(layout)
 }
 fn pixels(image: codec::Image, expected: &ImageSpec) -> Result<Vec<u8>> {
     let info = &image.info;
@@ -90,9 +93,16 @@ enum Access {
     Decode,
     /// Whole-image `decode_into` caller-owned interleaved storage.
     DecodeInto,
+    /// Whole-image `decode_into` caller-owned planar storage, one plane per
+    /// component.
+    DecodeIntoPlanar,
     /// One `Part1SourceIndex` and reused `Part1DecodeWorkspace` serving a
     /// declared grid of one-component windows, as an indexed block reader does.
     IndexedWindowWalk,
+    /// One source and reused `Part1DecodeWorkspace`, each window of the
+    /// declared grid prepared afresh by `prepare_part1_decode_from_source`, as
+    /// a block reader without a source index does.
+    SourceWindowWalk,
     /// `decode_partial_into_with_workspace` over a declared window grid with
     /// one reused `Part1DecodeWorkspace`.
     WorkspaceWindowSequence,
@@ -102,7 +112,9 @@ impl Access {
         match self {
             Self::Decode => "decode",
             Self::DecodeInto => "decode_into",
+            Self::DecodeIntoPlanar => "decode_into_planar",
             Self::IndexedWindowWalk => "indexed_window_walk",
+            Self::SourceWindowWalk => "source_window_walk",
             Self::WorkspaceWindowSequence => "workspace_window_sequence",
         }
     }
@@ -116,13 +128,15 @@ fn access(c: &Case) -> Result<(Access, Option<u32>)> {
     let access = match string(c, "access", "decode")? {
         "decode" => Access::Decode,
         "decode_into" => Access::DecodeInto,
+        "decode_into_planar" => Access::DecodeIntoPlanar,
         "indexed_window_walk" => Access::IndexedWindowWalk,
+        "source_window_walk" => Access::SourceWindowWalk,
         "workspace_window_sequence" => Access::WorkspaceWindowSequence,
         other => return Err(format!("unsupported decode access {other}")),
     };
     let windowed = matches!(
         access,
-        Access::IndexedWindowWalk | Access::WorkspaceWindowSequence
+        Access::IndexedWindowWalk | Access::SourceWindowWalk | Access::WorkspaceWindowSequence
     );
     let window = match (windowed, c.settings.get("window")) {
         (true, Some(value)) => Some(
@@ -145,8 +159,12 @@ fn access(c: &Case) -> Result<(Access, Option<u32>)> {
     if access != Access::Decode && c.output.reduction != 0 {
         return Err(format!("unsupported {} with reduction", access.name()));
     }
-    if access == Access::DecodeInto && c.output.region.is_some() {
-        return Err("unsupported decode_into region: whole-image only".into());
+    if matches!(access, Access::DecodeInto | Access::DecodeIntoPlanar) && c.output.region.is_some()
+    {
+        return Err(format!(
+            "unsupported {} region: whole-image only",
+            access.name()
+        ));
     }
     Ok((access, window))
 }
@@ -255,9 +273,14 @@ fn expected_format(spec: &ImageSpec) -> codec::SampleFormat {
         codec::SampleFormat::U16_LE
     }
 }
-/// The caller's sizing step for whole-image `decode_into`, outside timing.
-fn decode_into_info(input: &[u8], c: &Case) -> Result<codec::ImageInfo> {
-    let shape = codec::decode_shape(input, &full_options()).map_err(error)?;
+/// The caller's sizing step for whole-image `decode_into` into `layout`,
+/// outside timing.
+fn decode_into_info(
+    input: &[u8],
+    c: &Case,
+    layout: codec::ComponentLayout,
+) -> Result<codec::ImageInfo> {
+    let shape = codec::decode_shape(input, &options_for(layout)).map_err(error)?;
     let spec = &c.output.image;
     if shape.width != spec.width
         || shape.height != spec.height
@@ -272,7 +295,7 @@ fn decode_into_info(input: &[u8], c: &Case) -> Result<codec::ImageInfo> {
         shape.output_components,
         shape.sample_format,
         shape.color_model,
-        codec::ComponentLayout::Interleaved,
+        layout,
     )
     .map_err(error)
 }
@@ -292,39 +315,125 @@ fn decode_into(input: &[u8], info: &codec::ImageInfo, mut output: Vec<u8>) -> Re
     .map_err(error)?;
     Ok(output)
 }
+/// Caller storage for planar `decode_into`: one plane per component, written
+/// before timing like [`touched_output_buffer`].
+fn touched_planes(c: &Case) -> Result<Vec<Vec<u8>>> {
+    let spec = &c.output.image;
+    let plane = usize::try_from(u64::from(spec.width) * u64::from(spec.height))
+        .ok()
+        .and_then(|samples| samples.checked_mul(usize::from(spec.precision / 8)))
+        .ok_or("output plane byte count overflows")?;
+    let mut planes = std::hint::black_box(vec![vec![0_u8; plane]; usize::from(spec.components)]);
+    for plane in &mut planes {
+        plane.fill(0);
+    }
+    Ok(planes)
+}
+/// Run `call` on a planar target over `planes`, one tightly packed plane per
+/// component.
+fn with_planar_target(
+    info: &codec::ImageInfo,
+    planes: &mut [Vec<u8>],
+    call: impl FnOnce(&mut codec::ImageViewMut<'_>) -> codec::Result<()>,
+) -> Result<()> {
+    let stride_bytes = info.width as usize * usize::from(info.sample_format.bits_per_sample / 8);
+    let mut views = planes
+        .iter_mut()
+        .map(|plane| {
+            codec::PlaneMut::new(
+                plane,
+                info.width,
+                info.height,
+                stride_bytes,
+                info.sample_format,
+            )
+        })
+        .collect::<codec::Result<Vec<_>>>()
+        .map_err(error)?;
+    call(&mut codec::ImageViewMut::Planar {
+        info,
+        planes: &mut views,
+    })
+    .map_err(error)
+}
+fn decode_into_planar(
+    input: &[u8],
+    info: &codec::ImageInfo,
+    mut planes: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>> {
+    with_planar_target(info, &mut planes, |target| {
+        codec::decode_into(input, target, &options_for(codec::ComponentLayout::Planar))
+    })?;
+    Ok(planes)
+}
+/// Pack equal planes into the interleaved output every access delivers.
+fn interleave(c: &Case, planes: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let bytes = usize::from(c.output.image.precision / 8);
+    let mut output = output_buffer(c)?;
+    let pixel = planes.len() * bytes;
+    for (component, plane) in planes.iter().enumerate() {
+        if plane.len() * planes.len() != output.len() {
+            return Err("planar output size differs from requested semantics".into());
+        }
+        for (index, sample) in plane.chunks_exact(bytes).enumerate() {
+            let at = index * pixel + component * bytes;
+            output[at..at + bytes].copy_from_slice(sample);
+        }
+    }
+    Ok(output)
+}
 /// One fresh index and workspace per sample, then every component's windows
 /// in turn, one prepared single-component request each, as a block reader
 /// fetches one band's blocks.
 fn indexed_window_walk(input: &[u8], c: &Case, sequence: &[codec::Region]) -> Result<Vec<u8>> {
+    let index = codec::Part1SourceIndex::new(codec::SliceSource::new(input)).map_err(error)?;
+    window_walk(c, sequence, |request| index.prepare(request))
+}
+/// The same walk without a source index: each window's request is prepared
+/// from the source afresh, as the GDAL plugin's default mode does.
+fn source_window_walk(input: &[u8], c: &Case, sequence: &[codec::Region]) -> Result<Vec<u8>> {
+    let source = codec::SliceSource::new(input);
+    window_walk(c, sequence, |request| {
+        codec::prepare_part1_decode_from_source(&source, request)
+    })
+}
+/// One reused workspace, then every component's windows in turn, each
+/// prepared by `prepare` as a one-component request and executed into a
+/// freshly allocated plane.
+fn window_walk<'s>(
+    c: &Case,
+    sequence: &[codec::Region],
+    mut prepare: impl FnMut(
+        codec::Part1ComponentDecodeRequest<'_>,
+    ) -> codec::Result<codec::PreparedPart1Decode<'s>>,
+) -> Result<Vec<u8>> {
     let spec = &c.output.image;
     let bytes = usize::from(spec.precision / 8);
     let mut output = output_buffer(c)?;
-    let index = codec::Part1SourceIndex::new(codec::SliceSource::new(input)).map_err(error)?;
     let mut workspace = codec::Part1DecodeWorkspace::new();
     for component in 0..spec.components {
         for window in sequence {
-            let prepared = index
-                .prepare(codec::Part1ComponentDecodeRequest {
-                    component_indices: &[component],
-                    region: codec::TileRegionRequest {
-                        x: window.x,
-                        y: window.y,
-                        width: window.width,
-                        height: window.height,
-                    },
-                    discard_levels: 0,
-                    max_layers: None,
-                })
-                .map_err(error)?;
+            let prepared = prepare(codec::Part1ComponentDecodeRequest {
+                component_indices: &[component],
+                region: codec::TileRegionRequest {
+                    x: window.x,
+                    y: window.y,
+                    width: window.width,
+                    height: window.height,
+                },
+                discard_levels: 0,
+                max_layers: None,
+            })
+            .map_err(error)?;
             let info = prepared.info().clone();
             let [plane] = prepared.component_info() else {
-                return Err("indexed window did not return one component".into());
+                return Err("walked window did not return one component".into());
             };
             if plane.width != window.width
                 || plane.height != window.height
                 || plane.sample_format != expected_format(spec)
             {
-                return Err("indexed window geometry differs from requested semantics".into());
+                return Err("walked window geometry differs from requested semantics".into());
             }
             let stride = window.width as usize * bytes;
             let mut samples = vec![0_u8; stride * window.height as usize];
@@ -420,9 +529,12 @@ fn sha256(bytes: &[u8]) -> String {
 /// of its sequence. Outside timing; the routed headline output must match the
 /// recorded digest. A non-default access reports no route of its own: these
 /// name the route of the equivalent headline or window `decode_partial`.
+/// Planar `decode_into` also reports the bytes its reusable workspace retains
+/// after one call, which only the direct selective Part 1 component route uses.
 fn routes(
     stream: &[u8],
     c: &Case,
+    access: Access,
     window: Option<u32>,
     digest: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
@@ -449,6 +561,26 @@ fn routes(
         )
         .map_err(error)?;
         observed.insert("first_window_route".into(), serde_json::json!(route.name()));
+    }
+    if access == Access::DecodeIntoPlanar {
+        let info = decode_into_info(stream, c, codec::ComponentLayout::Planar)?;
+        let mut planes = touched_planes(c)?;
+        let mut workspace = codec::Part1DecodeWorkspace::new();
+        with_planar_target(&info, &mut planes, |target| {
+            codec::decode_into_with_workspace(
+                stream,
+                target,
+                &options_for(codec::ComponentLayout::Planar),
+                &mut workspace,
+            )
+        })?;
+        if sha256(&interleave(c, &planes)?) != digest {
+            return Err("workspace planar output differs from the recorded digest".into());
+        }
+        observed.insert(
+            "decode_into_workspace_retained_bytes".into(),
+            serde_json::json!(workspace.retained_heap_bytes()),
+        );
     }
     Ok(observed)
 }
@@ -628,7 +760,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             match (access, window) {
                 (Access::Decode, _) => run_samples(r, || decode(&input, c), record),
                 (Access::DecodeInto, _) => {
-                    let info = decode_into_info(&input, c)?;
+                    let info = decode_into_info(&input, c, codec::ComponentLayout::Interleaved)?;
                     run_prepared_samples(
                         r,
                         || touched_output_buffer(c),
@@ -636,9 +768,23 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                         record,
                     )
                 }
+                (Access::DecodeIntoPlanar, _) => {
+                    let info = decode_into_info(&input, c, codec::ComponentLayout::Planar)?;
+                    let mut record = record;
+                    run_prepared_samples(
+                        r,
+                        || touched_planes(c),
+                        |planes| decode_into_planar(&input, &info, planes),
+                        |planes| record(interleave(c, &planes)?),
+                    )
+                }
                 (Access::IndexedWindowWalk, Some(window)) => {
                     let sequence = windows(c, window)?;
                     run_samples(r, || indexed_window_walk(&input, c, &sequence), record)
+                }
+                (Access::SourceWindowWalk, Some(window)) => {
+                    let sequence = windows(c, window)?;
+                    run_samples(r, || source_window_walk(&input, c, &sequence), record)
                 }
                 (Access::WorkspaceWindowSequence, Some(window)) => {
                     let sequence = windows(c, window)?;
@@ -685,7 +831,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         };
         if let Some(record) = &decode_output {
             let digest = record["sha256"].as_str().ok_or("missing decode digest")?;
-            let observed = routes(&stream, c, window, digest)?;
+            let observed = routes(&stream, c, access, window, digest)?;
             result.diagnostics.extend(observed);
         }
         let started = Instant::now();

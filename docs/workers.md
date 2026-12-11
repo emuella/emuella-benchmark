@@ -163,10 +163,12 @@ correctness, `output_bytes` and digest compare directly with the headline decode
 |---|---|
 | `decode` (default) | `decode`, or `decode_partial` for a region or reduction |
 | `decode_into` | Whole-image `decode_into` into caller-owned interleaved storage |
+| `decode_into_planar` | Whole-image `decode_into` into caller-owned planar storage, one plane per component; the output is interleaved outside timing for verification |
 | `indexed_window_walk` | One `Part1SourceIndex` and one reused `Part1DecodeWorkspace`; for each component in turn, each window is prepared as a one-component request and executed into a freshly allocated plane, then placed in the output |
+| `source_window_walk` | As `indexed_window_walk`, but without an index: each window is prepared by `prepare_part1_decode_from_source` over the same source |
 | `workspace_window_sequence` | One reused `Part1DecodeWorkspace`; each window is decoded by `decode_partial_into_with_workspace` into a freshly allocated interleaved window, then placed in the output |
 
-The two windowed accesses require an explicit integer `window` from 1 to 65536.
+The three windowed accesses require an explicit integer `window` from 1 to 65536.
 Windows form a grid anchored at the image origin, visited row by row and clipped
 at the right and bottom image edges, as the GDAL plugin reads its blocks. The
 case's region, or the whole image, must follow that grid: it starts on a window
@@ -174,11 +176,15 @@ boundary and each extent is a multiple of `window` unless it reaches the image
 edge. `indexed_window_walk` mirrors the plugin's per-band block reads through the
 C ABI: one index and workspace for the walk, one prepared request and plane
 allocation per window. Construction of the index and workspace is inside every
-timed sample, because each sample opens the source afresh. `decode_into` sizes its
-target with `decode_shape` once outside timing and receives freshly zeroed
-caller storage before each sample, also outside timing; the decode call alone is
-timed. `decode_into` is whole-image only, and every access other than `decode`
-rejects reductions. A missing, misplaced or unaligned access setting is
+timed sample, because each sample opens the source afresh. `source_window_walk`
+mirrors the plugin's default mode, without `JP2EMUELLA_REQUIRE_SOURCE_INDEX`,
+which prepares each block read from the source with no index. `decode_into` and
+`decode_into_planar` size their target with `decode_shape` once outside timing
+and receive freshly zeroed caller storage before each sample, also outside
+timing; the decode call alone is timed. A planar request for whole components
+is the one `decode_into` admits to the direct selective component route (R12);
+interleaved storage takes the general direct write. Both are whole-image only,
+and every access other than `decode` rejects reductions. A missing, misplaced or unaligned access setting is
 `unsupported`; a malformed `window` value fails the batch.
 
 Every successful Emuella decode response records
@@ -228,7 +234,11 @@ Native workers report observed Linux `/proc/self/status` `VmHWM` in bytes. This
 is the peak RSS of the entire batch process, including setup and verification;
 it is not a codec-only peak allocation measurement. The headline cross-check
 of a non-default decode access runs after RSS is read, so it never raises the
-reported peak. OpenJPH leaves RSS absent
+reported peak. The peak does include the reference, held as 32-bit samples,
+and every buffer held for verification after the timed call: a 32-bit
+expansion of the output and, for the planar access, an interleaved copy. These
+can exceed the codec's own working set and so set the peak, so a peak-RSS
+ratio compares whole batch processes, not codec allocations alone. OpenJPH leaves RSS absent
 because the wrapper's peak would not measure its codec child.
 
 Diagnostic Emuella requests perform a separate prepared Part 1 decode after the
@@ -245,7 +255,13 @@ the headline request, whose routed output must match the recorded
 `decode_output` digest, and, for a windowed access, `first_window_route` for the
 first window of its sequence as an interleaved partial decode. A non-default
 access has no route entry point of its own, so these name the route of the
-equivalent `decode` or window `decode_partial`, not of the access itself. The facade exposes no plan memory, planned parallelism or
+equivalent `decode` or window `decode_partial`, not of the access itself.
+For `decode_into_planar`, a diagnostic request also repeats the planar decode
+once through `decode_into_with_workspace` with a fresh workspace, outside
+timing, checks its digest against `decode_output`, and records
+`decode_into_workspace_retained_bytes`. Only the direct selective component
+route uses that workspace, so a non-zero value shows that the request reached
+R12. The facade exposes no plan memory, planned parallelism or
 preparation phase timings, so these are no longer recorded. Unsupported diagnostic routes include
 `diagnostics.unsupported_reason` while retaining the independently valid headline
 measurements. If preparation succeeds but diagnostic execution is unsupported,

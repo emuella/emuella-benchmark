@@ -3,10 +3,11 @@
 
 A protocol declaration names its endpoints (one benchmark case each) and one
 registered acceptance policy. The runner freezes the register before any
-observation, refuses a design whose worst case exceeds the policy's
-observation window, runs the harness `pair` command under that deadline, and
-derives bit-identity receipts, the fixed-pair design receipt and the declared
-acceptance from the retained runs. It never edits, reruns or replaces a batch.
+observation, refuses a design whose worst case, harness overhead included,
+exceeds the policy's observation window, runs the harness `pair` command under
+that deadline and the session evidence cap, and derives bit-identity receipts,
+the fixed-pair design receipt and the declared acceptance from the retained
+runs. It never edits, reruns or replaces a batch.
 """
 import argparse
 import hashlib
@@ -31,7 +32,15 @@ POLICIES = {
 }
 OBSERVATION_SECONDS = {RETIREMENT: 7200, DISCOVERY: 3600}
 EVIDENCE_BYTES = 2 * 1024**3
+# How often the running harness's evidence is measured against the cap.
+EVIDENCE_POLL_SECONDS = 1
+# Admission margin for harness work outside every worker's batch timeout: per
+# process (request, spawn, polling, response and batch records) and per session
+# (identities, asset digests, run records and the comparison).
+HARNESS_MS_PER_PROCESS = 100
+HARNESS_SECONDS_PER_SESSION = 60
 TIMING_VERDICTS = ("improved", "equivalent", "inconclusive", "regressed")
+SIDES = ("baseline", "candidate")
 PROTOCOL_KEYS = {"schema", "name", "acceptance", "timeout_ms", "max_observation_seconds",
                  "environment_tags", "endpoints"}
 # Fields the harness serialises with a default when a declaration omits them.
@@ -86,8 +95,11 @@ def validate(protocol):
     ids = [e.get("id") if isinstance(e, dict) else None for e in endpoints]
     if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
         raise ValueError("endpoint ids must be unique nonempty strings")
-    # Every endpoint runs once per side per pair, each process bounded by the timeout.
-    worst = math.ceil(timeout * 2 * pairs * len(endpoints) / 1000)
+    # Every endpoint runs once per side per pair, each process bounded by the
+    # timeout, plus the harness's own work around the processes.
+    processes = 2 * pairs * len(endpoints)
+    worst = math.ceil((timeout + HARNESS_MS_PER_PROCESS) * processes / 1000) \
+        + HARNESS_SECONDS_PER_SESSION
     if worst > window:
         raise ValueError(f"admission refused: worst case {worst} s exceeds the "
                          f"{window} s observation window")
@@ -158,7 +170,10 @@ def stop_tree(process):
     """
     held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
-        os.killpg(process.pid, signal.SIGSTOP)
+        try:
+            os.killpg(process.pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            pass  # The harness group ended just before the stop.
         table = process_table()
         groups, frontier = {process.pid}, [process.pid]
         while frontier:
@@ -177,8 +192,13 @@ def stop_tree(process):
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
-def invoke(command, log, seconds):
-    """Run the harness under a deadline; stop its whole tree at the deadline or on SIGTERM."""
+def invoke(command, log, seconds, evidence=None):
+    """Run the harness under a deadline and, given an evidence directory, the cap.
+
+    Returns `(exit_code, None)` when the harness exits, or `(None, reason)`
+    after stopping its whole tree, where `reason` is `deadline` or
+    `evidence_cap`. SIGTERM also stops the tree and ends the runner with 143.
+    """
     original = signal.pthread_sigmask(signal.SIG_BLOCK, set())
     previous = signal.signal(signal.SIGTERM, terminate)
     stopping = False
@@ -186,14 +206,25 @@ def invoke(command, log, seconds):
         with open(log, "x") as output:
             process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
                                        start_new_session=True)
+            deadline = time.monotonic() + seconds
             try:
-                return process.wait(timeout=seconds)
-            except subprocess.TimeoutExpired:
-                stop_tree(process)
-                return None
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_tree(process)
+                        return None, "deadline"
+                    try:
+                        return process.wait(timeout=min(remaining, EVIDENCE_POLL_SECONDS)), None
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if evidence is not None and evidence_bytes(evidence) > EVIDENCE_BYTES:
+                        stop_tree(process)
+                        return None, "evidence_cap"
             except Terminated:
                 stopping = True
-                stop_tree(process)
+                # A SIGTERM held during a completed stop arrives once it ends.
+                if process.returncode is None:
+                    stop_tree(process)
                 raise SystemExit(128 + signal.SIGTERM)
     except Terminated:
         # A SIGTERM held while the deadline stopped the harness.
@@ -219,12 +250,13 @@ def run(benchmark, declaration, baseline, candidate, output):
         frozen_unix_ms=int(time.time() * 1000)))
     write_new(output / "experiment.json", design)
     started = time.monotonic()
-    code = invoke([str(benchmark), "pair", str(output / "experiment.json"), str(baseline),
-                   str(candidate), str(output / "pair")], output / "pair.log",
-                  protocol["max_observation_seconds"])
+    code, stopped = invoke([str(benchmark), "pair", str(output / "experiment.json"),
+                            str(baseline), str(candidate), str(output / "pair")],
+                           output / "pair.log", protocol["max_observation_seconds"], output)
     elapsed = time.monotonic() - started
     result = assess(output, dict(exit_code=code, elapsed_seconds=round(elapsed, 3),
-                                 deadline_expired=code is None))
+                                 deadline_expired=stopped == "deadline",
+                                 evidence_cap_exceeded=stopped == "evidence_cap"))
     write_new(output / "result.json", result)
     return result
 
@@ -237,7 +269,45 @@ def load(path):
 
 
 def evidence_bytes(root):
-    return sum(p.stat().st_size for p in Path(root).rglob("*") if p.is_file())
+    """Bytes of every regular file under `root`; a file removed meanwhile counts nothing."""
+    total = 0
+    for path in Path(root).rglob("*"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except FileNotFoundError:
+            pass
+    return total
+
+
+def incomplete_batches(runs):
+    """Each side's batches that did not complete, by endpoint and harness status."""
+    found = {}
+    for side, run in zip(SIDES, runs):
+        for batch in run["batches"]:
+            if batch["status"] != "ok":
+                statuses = found.setdefault(side, {}).setdefault(batch["case_id"], {})
+                statuses[batch["status"]] = statuses.get(batch["status"], 0) + 1
+    return found
+
+
+def incomplete_reasons(found):
+    """A timed-out side is reported apart from a side whose batches failed otherwise."""
+    reasons = []
+    for side in SIDES:
+        timed_out, failed = [], []
+        for endpoint, statuses in sorted(found.get(side, {}).items()):
+            if statuses.get("timeout"):
+                timed_out.append(f"{endpoint} ({statuses['timeout']})")
+            others = {k: v for k, v in statuses.items() if k != "timeout"}
+            if others:
+                failed.append(f"{endpoint} (" + ", ".join(
+                    f"{status} {count}" for status, count in sorted(others.items())) + ")")
+        if timed_out:
+            reasons.append(f"{side} timed out: " + ", ".join(timed_out))
+        if failed:
+            reasons.append(f"{side} failed: " + ", ".join(failed))
+    return reasons
 
 
 def digests(run, case_id):
@@ -306,11 +376,15 @@ def assess(output, execution=None):
     result["evidence_bytes"] = size
     if result["execution"].get("deadline_expired"):
         return finish("blocked", "observation window expired; the harness was stopped")
+    if result["execution"].get("evidence_cap_exceeded"):
+        return finish("blocked", "evidence exceeded the 2 GiB session cap during the run; "
+                      "the harness was stopped")
     comparison = load(output / "pair" / "comparison.json")
-    runs = [load(output / "pair" / side / "run.json") for side in ("baseline", "candidate")]
+    runs = [load(output / "pair" / side / "run.json") for side in SIDES]
     if comparison is None or None in runs:
         return finish("blocked", "the harness did not complete a paired comparison")
     result["comparison"] = comparison
+    result["incomplete_batches"] = incomplete_batches(runs)
     frozen_ok = sha256(canonical(protocol["endpoints"])) == register["register_sha256"] \
         and experiment(protocol) == frozen
     receipts = {}
@@ -330,7 +404,12 @@ def assess(output, execution=None):
 
 
 def retirement(result, comparison):
-    """Decision 0007 on every endpoint, with the workspace helper's dispositions."""
+    """Decision 0007 on every endpoint, with the workspace helper's dispositions.
+
+    One difference is deliberate: an endpoint whose relative interval is
+    undefined (`inconclusive`) is `ineligible`, a failed attempt under this
+    protocol, where the helper reports invalid evidence.
+    """
     def finish(disposition, *reasons):
         result["disposition"] = disposition
         result["reasons"] = list(reasons)
@@ -345,7 +424,8 @@ def retirement(result, comparison):
         return finish("blocked", "missing or invalid confirmation design: " + ", ".join(unsound))
     missing = [e for e in endpoints if e not in evidence["bit_identity"]]
     if missing:
-        return finish("blocked", "missing bit-identity receipt: " + ", ".join(missing))
+        return finish("blocked", *incomplete_reasons(result["incomplete_batches"]),
+                      "missing bit-identity receipt: " + ", ".join(missing))
     differs = [e for e in endpoints if evidence["bit_identity"][e] == "fail"]
     if differs:
         return finish("ineligible", "output differs from the baseline: " + ", ".join(differs))
@@ -354,11 +434,17 @@ def retirement(result, comparison):
         return finish("blocked", "comparison coverage differs from the frozen endpoint register")
     if comparison.get("verdict") not in TIMING_VERDICTS:
         return finish("blocked", "invalid or incomparable timing evidence")
-    slower, larger = [], []
+    slower, undefined, larger = [], [], []
     for case in cases:
         interval = case.get("relative_interval_99")
-        if case.get("verdict") not in TIMING_VERDICTS or interval is None or len(interval) != 2 \
-                or not all(math.isfinite(v) for v in interval) or interval[0] > interval[1]:
+        # The comparator leaves an inconclusive endpoint's interval undefined
+        # when its noise interval reaches zero. That does not meet the time
+        # rule, so the protocol counts it as a failed attempt.
+        if case.get("verdict") == "inconclusive" and interval is None:
+            undefined.append(case["case_id"])
+        elif case.get("verdict") not in TIMING_VERDICTS or interval is None \
+                or len(interval) != 2 or not all(math.isfinite(v) for v in interval) \
+                or interval[0] > interval[1]:
             return finish("blocked", "missing or invalid per-endpoint timing evidence")
         peaks = []
         for side in ("baseline_measurements", "candidate_measurements"):
@@ -369,7 +455,7 @@ def retirement(result, comparison):
                 return finish("blocked", "peak RSS not observed in every fresh process: "
                               + case["case_id"])
             peaks.append(peak)
-        if interval[1] > POLICIES[RETIREMENT]["time_upper_bound"]:
+        if interval is not None and interval[1] > POLICIES[RETIREMENT]["time_upper_bound"]:
             slower.append(case["case_id"])
         # Integer arithmetic keeps the 110% boundary exact.
         if peaks[1] * 100 > peaks[0] * POLICIES[RETIREMENT]["rss_percent"]:
@@ -377,6 +463,9 @@ def retirement(result, comparison):
     reasons = []
     if slower:
         reasons.append("time upper bound above +5%: " + ", ".join(slower))
+    if undefined:
+        reasons.append("time rule not met, relative interval undefined (inconclusive), "
+                       "counted as a failed attempt: " + ", ".join(undefined))
     if larger:
         reasons.append("peak RSS above 110% of the baseline: " + ", ".join(larger))
     if reasons:

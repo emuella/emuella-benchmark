@@ -40,6 +40,13 @@ def batch(case_id, round_, index, digest=DIGEST, rss=1000, status='ok'):
                 response=dict(samples_ns=[1], peak_rss_bytes=rss, diagnostics=diagnostics))
 
 
+def incomplete(run, case_id, round_, status):
+    """Mark one retained batch as the harness records a batch without a response."""
+    for b in run['batches']:
+        if (b['case_id'], b['round']) == (case_id, round_):
+            b.update(status=status, detail=status, response=None)
+
+
 def runs(design, pairs=20):
     """An AB/BA paired sequence exactly as the harness `pair` command orders it."""
     a, b, index = [], [], 0
@@ -106,11 +113,15 @@ class Declarations(unittest.TestCase):
             fp.validate(discovery)
 
     def test_admission_bounds_the_worst_case_before_any_process(self):
+        # 80 processes (2 sides x 20 pairs x 2 endpoints), each bounded by the
+        # timeout plus the per-process harness margin, then the session margin:
+        # (89.150 + 0.100) x 80 + 60 = 7200 s.
+        self.assertEqual((fp.HARNESS_MS_PER_PROCESS, fp.HARNESS_SECONDS_PER_SESSION), (100, 60))
         protocol = declaration()
-        protocol['timeout_ms'] = 90_001  # 90.001 s x 2 sides x 20 pairs x 2 endpoints
-        with self.assertRaisesRegex(ValueError, 'admission refused'):
+        protocol['timeout_ms'] = 89_151
+        with self.assertRaisesRegex(ValueError, 'admission refused: worst case 7201 s'):
             fp.validate(protocol)
-        protocol['timeout_ms'] = 90_000
+        protocol['timeout_ms'] = 89_150
         self.assertEqual(fp.validate(protocol), 20)
 
 
@@ -184,6 +195,55 @@ class Assessment(unittest.TestCase):
         result = self.retain(protocol, absent)
         self.assertEqual(result['disposition'], 'blocked')
         self.assertNotIn('one', result['evidence']['bit_identity'])
+
+    def test_timed_out_side_is_reported_apart_from_a_failed_one(self):
+        protocol = declaration()
+        design = fp.experiment(protocol)
+        pair_runs = runs(design)
+        baseline, candidate = pair_runs
+        incomplete(candidate, 'one', 3, 'timeout')
+        incomplete(candidate, 'one', 7, 'timeout')
+        incomplete(baseline, 'eight', 5, 'crashed')
+        incomplete(baseline, 'eight', 6, 'timeout')
+        result = self.retain(protocol, pair_runs)
+        self.assertEqual(result['disposition'], 'blocked')
+        self.assertEqual(result['incomplete_batches'], {
+            'baseline': {'eight': {'crashed': 1, 'timeout': 1}},
+            'candidate': {'one': {'timeout': 2}}})
+        self.assertEqual(result['reasons'], [
+            'baseline timed out: eight (1)', 'baseline failed: eight (crashed 1)',
+            'candidate timed out: one (2)', 'missing bit-identity receipt: one, eight'])
+        # The design itself was followed: no batch was replaced or repeated.
+        self.assertEqual(result['evidence']['fixed_pair_design'], 'pass')
+        failed_only = runs(design)
+        incomplete(failed_only[1], 'eight', 0, 'failed')
+        result = self.retain(protocol, failed_only)
+        self.assertEqual(result['reasons'], [
+            'candidate failed: eight (failed 1)', 'missing bit-identity receipt: eight'])
+        self.assertEqual(self.retain(protocol)['incomplete_batches'], {})
+
+    def test_undefined_interval_counts_as_a_failed_attempt(self):
+        protocol = declaration()
+        compared = comparison(['one', 'eight'], verdict='inconclusive')
+        compared['cases'][1]['relative_interval_99'] = None
+        result = self.retain(protocol, compared=compared)
+        self.assertEqual(result['disposition'], 'ineligible')
+        self.assertEqual(result['reasons'], [
+            'time rule not met, relative interval undefined (inconclusive), '
+            'counted as a failed attempt: eight'])
+        # Memory is still assessed on that endpoint.
+        compared['cases'][1]['candidate_measurements']['peak_rss_bytes'] = 1101
+        self.assertEqual(len(self.retain(protocol, compared=compared)['reasons']), 2)
+        # A defined but straddling inconclusive interval is judged on its upper bound.
+        straddling = comparison(['one', 'eight'], upper=0.04, verdict='inconclusive')
+        self.assertEqual(self.retain(protocol, compared=straddling)['disposition'],
+                         'eligible_for_review')
+        # Any other endpoint without an interval is invalid evidence, not a failure.
+        absent = comparison(['one', 'eight'])
+        absent['cases'][0]['relative_interval_99'] = None
+        result = self.retain(protocol, compared=absent)
+        self.assertEqual(result['disposition'], 'blocked')
+        self.assertIn('timing evidence', result['reasons'][0])
 
     def test_rss_must_be_observed_in_every_fresh_process(self):
         result = self.retain(declaration(), compared=comparison(['one', 'eight'], observed=19))
@@ -273,6 +333,10 @@ class Execution(unittest.TestCase):
         protocol['acceptance']['pairs'] = 5
         protocol['timeout_ms'] = 100
         protocol['max_observation_seconds'] = 1
+        # A one-second window admits nothing with the harness margins in place.
+        for name in ('HARNESS_MS_PER_PROCESS', 'HARNESS_SECONDS_PER_SESSION'):
+            self.addCleanup(setattr, fp, name, getattr(fp, name))
+            setattr(fp, name, 0)
         (self.root / 'protocol.json').write_text(json.dumps(protocol))
         marker = self.root / 'child.pid'
         harness = self.harness(
@@ -287,6 +351,41 @@ class Execution(unittest.TestCase):
         self.assertTrue(result['execution']['deadline_expired'])
         self.assertEqual(result['disposition'], 'blocked')
         self.assertGone(int(marker.read_text()))
+
+    def test_evidence_cap_stops_the_harness_during_the_run(self):
+        protocol = declaration(fp.DISCOVERY, endpoints=('one',))
+        protocol['acceptance']['pairs'] = 5
+        (self.root / 'protocol.json').write_text(json.dumps(protocol))
+        marker = self.root / 'child.pid'
+        harness = self.harness(
+            'import pathlib, subprocess, sys, time\n'
+            'child = subprocess.Popen(["sleep", "30"], process_group=0)\n'
+            f'open({str(marker)!r}, "w").write(str(child.pid))\n'
+            'out = pathlib.Path(sys.argv[5]); out.mkdir()\n'
+            '(out / "batch.json").write_bytes(b"x" * 4096)\n'
+            'time.sleep(30)')
+        original = fp.EVIDENCE_BYTES
+        fp.EVIDENCE_BYTES = 4096
+        self.addCleanup(setattr, fp, 'EVIDENCE_BYTES', original)
+        started = time.monotonic()
+        result = fp.run(harness, self.root / 'protocol.json', 'b', 'c', self.root / 'out')
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result['execution']['exit_code'], None)
+        self.assertTrue(result['execution']['evidence_cap_exceeded'])
+        self.assertFalse(result['execution']['deadline_expired'])
+        self.assertEqual(result['disposition'], 'blocked')
+        self.assertIn('during the run', result['reasons'][0])
+        self.assertGone(int(marker.read_text()))
+
+    def test_harness_within_the_cap_runs_to_completion(self):
+        protocol = declaration(fp.DISCOVERY, endpoints=('one',))
+        protocol['acceptance']['pairs'] = 5
+        (self.root / 'protocol.json').write_text(json.dumps(protocol))
+        harness = self.harness('import time; time.sleep(1.5)')
+        result = fp.run(harness, self.root / 'protocol.json', 'b', 'c', self.root / 'out')
+        self.assertEqual(result['execution']['exit_code'], 0)
+        self.assertFalse(result['execution']['evidence_cap_exceeded'])
+        self.assertIn('did not complete', result['reasons'][0])
 
     def assertGone(self, child):
         for _ in range(50):

@@ -174,10 +174,12 @@ fn output(response: &WorkerResponse, access: &str) -> String {
     assert_eq!(record["verified_outputs"], json!(3));
     record["sha256"].as_str().unwrap().to_owned()
 }
-const ACCESSES: [(&str, Option<u32>); 4] = [
+const ACCESSES: [(&str, Option<u32>); 6] = [
     ("decode", None),
     ("decode_into", None),
+    ("decode_into_planar", None),
     ("indexed_window_walk", Some(32)),
+    ("source_window_walk", Some(32)),
     ("workspace_window_sequence", Some(32)),
 ];
 
@@ -231,6 +233,8 @@ fn windowed_accesses_cover_an_aligned_region_like_the_partial_decode() {
     for (access, window) in [
         ("decode", None),
         ("indexed_window_walk", Some(32)),
+        ("source_window_walk", Some(32)),
+        ("source_window_walk", Some(16)),
         ("workspace_window_sequence", Some(32)),
         ("workspace_window_sequence", Some(16)),
     ] {
@@ -251,6 +255,7 @@ fn ht_lossy_accesses_match_the_headline_decode() {
         for (access, window) in [
             ("decode", None),
             ("decode_into", None),
+            ("decode_into_planar", None),
             ("workspace_window_sequence", Some(32)),
         ] {
             let response = invoke(temp.path(), with_access(base.clone(), access, window));
@@ -299,11 +304,39 @@ fn diagnostics_name_the_headline_and_first_window_routes() {
             window.is_some(),
             "{coding} {access}: {observed}"
         );
+        assert_eq!(
+            observed["decode_into_workspace_retained_bytes"].is_u64(),
+            access == "decode_into_planar",
+            "{coding} {access}: {observed}"
+        );
     }
     // Timed requests carry no route observation.
     let response = invoke(temp.path(), with_access(classic, "decode", None));
     assert!(!response.diagnostics.contains_key("observations"));
     assert!(!response.diagnostics.contains_key("headline_route"));
+}
+
+#[test]
+fn planar_decode_into_reaches_the_direct_component_route() {
+    // Only the direct selective Part 1 component route uses the reusable
+    // workspace, so retained bytes show that a planar target reached it.
+    for (components, precision) in [(1, 8), (3, 16)] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = classic(temp.path(), components, precision);
+        let response = invoke_with(
+            temp.path(),
+            with_access(base, "decode_into_planar", None),
+            true,
+        );
+        output(&response, "decode_into_planar");
+        let observed = &response.diagnostics["observations"];
+        assert!(
+            observed["decode_into_workspace_retained_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0),
+            "{components}x{precision}: {observed}"
+        );
+    }
 }
 
 #[test]
@@ -313,7 +346,9 @@ fn every_call_runs_on_an_ordinary_thread_with_the_global_budget() {
         (1, "decode", None),
         (8, "decode", None),
         (8, "decode_into", None),
+        (8, "decode_into_planar", None),
         (8, "indexed_window_walk", Some(32)),
+        (8, "source_window_walk", Some(32)),
         (3, "workspace_window_sequence", Some(32)),
     ] {
         let mut c = with_access(classic(temp.path(), 3, 8), access, window);
@@ -347,6 +382,14 @@ fn undeclared_or_unaligned_accesses_are_explicitly_unsupported() {
     unsupported(
         with_access(base.clone(), "indexed_window_walk", None),
         "missing window",
+    );
+    unsupported(
+        with_access(base.clone(), "source_window_walk", None),
+        "missing window",
+    );
+    unsupported(
+        with_access(base.clone(), "decode_into_planar", Some(32)),
+        "window on a planar whole request",
     );
     unsupported(
         with_access(base.clone(), "decode_into", Some(32)),
@@ -386,7 +429,16 @@ fn undeclared_or_unaligned_accesses_are_explicitly_unsupported() {
     });
     region.output.image.width = 32;
     region.output.image.height = 32;
-    unsupported(region, "decode_into is whole-image only");
+    unsupported(region.clone(), "decode_into is whole-image only");
+    region
+        .settings
+        .insert("access".into(), json!("decode_into_planar"));
+    unsupported(region, "decode_into_planar is whole-image only");
+    let mut reduced = with_access(base.clone(), "decode_into_planar", None);
+    reduced.output.reduction = 1;
+    reduced.output.image.width = WIDTH.div_ceil(2);
+    reduced.output.image.height = HEIGHT.div_ceil(2);
+    unsupported(reduced, "planar reduction outside decode");
     let mut encode = with_access(base, "decode", None);
     encode.operation = Operation::Encode;
     encode.input = encode.reference.take().unwrap();
