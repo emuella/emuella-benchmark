@@ -675,5 +675,104 @@ class ReservationTests(unittest.TestCase):
         self.assertEqual((journal['condition'], journal['partition_mode']), ('balanced-aa', 'root'))
 
 
+
+class InspectTests(unittest.TestCase):
+    """Read-only admission on an authored host that matches the reserved host."""
+
+    RELEASES = {261: 'systemd 261 (261.1-1-arch)\n+PAM +AUDIT -SELINUX',
+                262: 'systemd 262 (262-1-arch)\n+PAM +AUDIT -SELINUX'}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.sys, self.cg = root / 'cpu', root / 'cgroup'
+        self.files = {}
+        self.put(self.sys / 'online', '0-31')
+        self.put(self.sys / 'cpufreq/boost', '1')
+        self.put(self.sys / 'smt/control', 'on')
+        for c in range(32):
+            for key in r.POLICY:
+                self.put(self.sys / f'cpu{c}/cpufreq' / key, 'performance' if key == 'scaling_governor' else '1')
+        for c in range(16):
+            self.put(self.sys / f'cpu{c}/topology/thread_siblings_list', f'{c},{c + 16}')
+            self.put(self.sys / f'cpu{c}/topology/physical_package_id', '0')
+            self.put(self.sys / f'cpu{c}/topology/core_id', str(c))
+        self.put(self.cg / 'cpuset.mems.effective', '0')
+        self.put(self.cg / 'cgroup.controllers', 'cpuset cpu io memory hugetlb pids rdma misc dmem')
+        self.put(self.cg / 'cpuset.cpus.isolated', '')
+        self.put(self.cg / 'cgroup.subtree_control', 'cpu memory pids')
+        self.put(self.cg / 'cgroup.procs', '2\n3')
+        # Process flags come from an authored /proc: 2 is a kernel thread, 9 is not.
+        self.proc = {'2': '2 (kthreadd) S 0 0 0 0 -1 2129984 0', '3': '3 (a) b) I 2 0 0 0 -1 2129984 0',
+                     '9': '9 (task) S 1 9 9 0 -1 4194560 0'}
+        self.addCleanup(patch.stopall)
+        patch.object(r, 'SYS', self.sys).start()
+        patch.object(r, 'CG', self.cg).start()
+        real = r.read
+        def read(path):
+            parts = Path(path).parts
+            if parts[:2] == ('/', 'proc'):
+                if parts[2] not in self.proc:
+                    raise FileNotFoundError(path)
+                return self.proc[parts[2]]
+            return real(path)
+        patch.object(r, 'read', side_effect=read).start()
+        self.version = patch.object(r, 'command').start()
+
+    def put(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value + '\n')
+
+    def test_admitted_releases_pass_every_host_check_and_snapshot_alike(self):
+        snapshots = {}
+        for release, report in self.RELEASES.items():
+            with self.subTest(release=release):
+                self.version.return_value = report
+                snapshots[release] = r.inspect()
+                self.version.assert_called_with('/usr/bin/systemctl', '--version')
+        self.assertEqual(snapshots[261], snapshots[262])
+        self.assertEqual(snapshots[262]['root_controllers'], 'cpu memory pids')
+        self.assertEqual(snapshots[262]['isolated'], '')
+        self.assertEqual(len(snapshots[262]['policy']['cpus']), 32)
+
+    def test_other_or_unparsable_releases_fail_closed_before_host_reads(self):
+        (self.sys / 'online').unlink()  # Any host read after the gate would raise differently.
+        for report in ('systemd 260 (260.1-1)', 'systemd 263 (263-1)', 'systemd 262~rc1',
+                       'systemd', 'elogind 262', ''):
+            with self.subTest(report=report):
+                self.version.return_value = report
+                with self.assertRaisesRegex(ValueError, 'systemd 261 and 262 only|unrecognised systemd'):
+                    r.inspect()
+        self.assertEqual(r.SYSTEMD_RELEASES, (261, 262))
+
+    def test_each_host_check_still_refuses_on_262(self):
+        self.version.return_value = self.RELEASES[262]
+        cases = (
+            (self.sys / 'online', '0-15', 'CPUs 0-31'),
+            (self.sys / 'cpu3/topology/thread_siblings_list', '3,4', 'SMT topology'),
+            (self.sys / 'cpu5/topology/core_id', '4', 'physical core'),
+            (self.cg / 'cpuset.mems.effective', '0-1', 'NUMA'),
+            (self.cg / 'cgroup.controllers', 'cpu io memory pids', 'cpuset controller'),
+            (self.cg / 'cpuset.cpus.isolated', '0-7', 'isolated allocation'),
+            (self.cg / 'cgroup.procs', '2\n9', 'ordinary process'),
+        )
+        for path, value, message in cases:
+            with self.subTest(path=path.name):
+                original = path.read_text()
+                path.write_text(value + '\n')
+                try:
+                    with self.assertRaisesRegex(ValueError, message):
+                        r.inspect()
+                finally:
+                    path.write_text(original)
+        r.inspect()
+
+    def test_exited_root_process_is_skipped_as_before(self):
+        self.version.return_value = self.RELEASES[262]
+        self.put(self.cg / 'cgroup.procs', '2\n4')  # 4 exits between the two reads.
+        self.assertEqual(r.inspect()['online'], '0-31')
+
+
 if __name__ == '__main__':
     unittest.main()

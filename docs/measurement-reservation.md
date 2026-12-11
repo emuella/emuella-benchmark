@@ -14,7 +14,7 @@ below supplies a separate short diagnostic reservation. `balanced-aa` supplies a
 three-hour reservation for the identical-production-binary A/A study. Each uses
 its own runtime directory and receipts, preserving earlier reservations.
 
-This bounded implementation admits systemd 261, cgroup v2, logical CPUs 0–31,
+This bounded implementation admits systemd 261 or 262, cgroup v2, logical CPUs 0–31,
 sibling pairs `n,n+16`, sixteen distinct physical cores and NUMA node 0. It reserves
 CPUs **0–7,16–23**; the existing runner uses 0–7 or 0, leaving siblings unused.
 The supervisor and controller use **8–15,24–31**. Other ordinary cgroups are
@@ -42,14 +42,54 @@ systemd root
 
 Systemd owns the service and enables the necessary controllers. The helper owns
 its delegated descendants. **One explicit API exception is required:** systemd
-261 has no exclusive-mask property, so the helper records and writes
-`cpuset.cpus.exclusive` at its own service boundary. The inspected v261
-implementation does not write that field. All other raw CPU/memory configuration
-writes are below the delegation boundary. This is not claimed to be entirely
-native systemd partition configuration; other systemd versions fail closed.
+261 and 262 have no exclusive-mask property, so the helper records and writes
+`cpuset.cpus.exclusive` at its own service boundary. Neither the inspected v261
+implementation nor the v262 build on the reserved host writes that field. All
+other raw CPU/memory configuration writes are below the delegation boundary.
+This is not claimed to be entirely native systemd partition configuration; other
+systemd versions, and an unparsable `systemctl --version` report, fail closed.
 See the [systemd v261 implementation](https://github.com/systemd/systemd/blob/v261/src/core/cgroup.c),
 [delegation ownership guidance](https://systemd.io/CGROUP_DELEGATION/) and
 [kernel partition requirements](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpuset).
+
+### systemd 262 admission
+
+The reserved host moved from systemd 261.1 to 262 after the last verified lease,
+in the same update that moved its kernel from 7.1.3 to 7.2.7 and Python from
+3.14.6 to 3.14.7. Admitting 262 rests on read-only observations of that host,
+not on a live lease:
+
+- `systemctl --version` reports `systemd 262 (262-1-arch)`; the helper reads the
+  release number from that first line.
+- Neither the installed 262 manager library nor the 261.1 one, read from the
+  host's cached package, contains the string `cpuset.cpus.exclusive`. Both expose `CPUSetPartition=`,
+  which writes `cpuset.cpus.partition` and which this helper does not use, and
+  neither has an exclusive-mask property. The service-boundary exception is
+  therefore unchanged.
+- The 262 `TRANSIENT-SETTINGS.md` lists every property the helper passes to
+  `systemd-run` as supported for transient units: `Type=`, `Delegate=`,
+  `DelegateSubgroup=`, `AllowedCPUs=`, `CPUAffinity=`, `RuntimeMaxSec=`,
+  `TimeoutStopSec=`, `KillMode=` and `ExecStopPost=`. `systemd-run --help` still
+  offers `--quiet`, `--collect`, `--unit` and `--slice`. The 262 release notes
+  record no change to cgroup delegation, cpuset handling or these properties;
+  their one transient-unit change widens the properties the Varlink
+  `StartTransient()` method accepts and removes none.
+- `systemctl show` still answers `InvocationID`, `ActiveState` and
+  `ControlGroup`, with a root-slice unit's group reported as `/NAME`, which
+  `configure` and recovery compare.
+- With 262 admitted, read-only `inspect` passes every host check, and its
+  snapshot (policy, online CPUs, empty isolated set and root controllers
+  `cpu memory pids`) equals the `before` snapshot of the last verified 261 lease.
+  Restoration verification compares exactly that snapshot, so its baseline is
+  unchanged. systemd 262 adds a `workers` subgroup under `systemd-udevd.service`;
+  balanced admission walks every descendant and checks it like any other.
+
+A first live 262 lease, which is also the first on kernel 7.2.7, remains the
+proof of privileged setup and restoration. In particular, whether systemd 262
+returns the root controllers to their original set after collecting the unit,
+and how kernel 7.2.7 handles the exclusive-mask and partition writes, are
+unobserved. Both are checked and fail closed. Retain that lease's receipts before
+relying on it, as for the first 261 execution.
 
 The ordinary-user controller starts inside this service. Only the service-root,
 controller and worker `cgroup.procs` files are delegated to that user; the host
@@ -418,6 +458,129 @@ account identity, intervening host state or failed restoration also blocks. An
 administrator must investigate the retained evidence and establish the missing
 restoration observation; there is no passwordless reset or force override.
 A restored lease on the current boot is verified live again before a fresh start.
+
+### Clearing an orphaned intent record
+
+`start` writes `current.json` naming a fresh lease before the helper's `start`
+inspects the host and creates the lease directory. If inspection refuses (an
+unsupported systemd release, an ordinary process in the root cgroup, an existing
+isolated set) or the process dies before that directory exists, the record names
+a lease that was never created. `status`, `verify`, `stop` and `start` then fail
+with `No such file or directory` for that lease directory. The gateway offers no
+passwordless way past this; it is an administrator's operation.
+
+The record is orphaned, and safe to clear, only when every check below holds.
+Each is read-only and needs no elevation. Replace `LEASE-UUID` with the
+`lease_id` in the record:
+
+```sh
+cat /var/lib/emuella-measurement/current.json
+sha256sum /usr/local/libexec/emuella-measurement/manifest.json \
+  /usr/local/libexec/emuella-measurement/policy.json
+test ! -e /var/lib/emuella-measurement/leases/LEASE-UUID && \
+  test ! -L /var/lib/emuella-measurement/leases/LEASE-UUID && echo 'no lease directory'
+systemctl show -p LoadState --value emuella-measurement-reservation-LEASE-UUID.service
+ls -d /sys/fs/cgroup/emuella-measurement-reservation-*.service 2>/dev/null || echo 'no reservation cgroup'
+/usr/bin/python3 -I /usr/local/libexec/emuella-measurement/measurement_reservation.py inspect
+/usr/bin/python3 -I /absolute/reviewed-checkout/scripts/measurement_reservation.py inspect
+```
+
+The record's `installation` must name the installed manifest and policy
+digests as its `package_sha256` and `policy_sha256`, `LoadState` must
+be `not-found`, and the installed `inspect` must pass, or fail only on the cause
+that refused the start (such as the systemd release, before a reviewed repair is
+installed). In that case the reviewed revision's unprivileged `inspect` must
+pass, and its snapshot should equal the last verified lease's `before` snapshot
+in that lease's `journal.json`.
+Without a lease directory there is no journal, helper copy, unit or host write
+to restore. If the lease directory exists, the record is not orphaned: recover
+that lease through `stop` and `verify`, or under the journal, never by this
+procedure.
+
+Then retain the record under a new name, without editing or deleting it, and
+confirm the gateway sees no current lease:
+
+```sh
+test ! -e /var/lib/emuella-measurement/orphaned-intent-LEASE-UUID.json && \
+  sudo mv -T /var/lib/emuella-measurement/current.json \
+    /var/lib/emuella-measurement/orphaned-intent-LEASE-UUID.json
+sudo -n /usr/local/libexec/emuella-measurement/measurement_launcher.py status
+```
+
+`status` reports `state: "unused"`. The next `start` takes a fresh UUID and never
+reuses the retained identity. Earlier leases' directories and receipts stay in
+place. The retained record is evidence of a refused start, not a lease, and no
+measurement may cite it.
+
+### Replacing the installed revision
+
+The installer never replaces an existing installation, state directory or
+sudoers rule. To install a reviewed revision, an administrator retires the whole
+previous installation under retained names, then installs afresh. First confirm,
+with the previous installation's own `status`, that the current lease reports
+`restoration_verified: true` or the installation reports `state: "unused"` (after
+clearing any orphaned intent record as above), and that no reservation cgroup
+exists. Retiring state is never a way past an unresolved lease.
+
+As the ordinary user, package the exact merged revision outside any checkout and
+compare the printed `package_sha256` with the digest recorded in its reviewed
+pull request:
+
+```sh
+package_root="$(mktemp -d -t emuella-launcher-XXXXXX)"
+git -C /absolute/emuella-benchmark-checkout archive MERGED-REVISION \
+  scripts/install_measurement_launcher.py scripts/measurement_launcher.py \
+  scripts/measurement_reservation.py | tar -x -C "$package_root"
+/usr/bin/python3 -I "$package_root/scripts/install_measurement_launcher.py" package \
+  --output "$package_root/package"
+```
+
+Retire the previous installation. Moving the sudoers rule revokes the
+passwordless capability first; `visudo -c` must pass before continuing:
+
+```sh
+sudo mv -T /etc/sudoers.d/emuella-measurement \
+  /usr/local/libexec/emuella-measurement/sudoers.retired
+sudo visudo -c
+sudo mv -T /usr/local/libexec/emuella-measurement \
+  /usr/local/libexec/emuella-measurement.retired-OLD-SOURCE-REVISION
+sudo mv -T /var/lib/emuella-measurement \
+  /var/lib/emuella-measurement.retired-OLD-SOURCE-REVISION
+```
+
+Install through a bootstrap that reads the installer once, checks its reviewed
+SHA-256 and executes those same bytes, so a writable package directory cannot
+swap the installer between check and use:
+
+```sh
+sudo /usr/bin/python3 -I -c '
+import hashlib, sys
+path, expected = sys.argv[1], sys.argv[2]
+source = open(path, "rb").read()
+if hashlib.sha256(source).hexdigest() != expected:
+    sys.exit("installer digest differs from the reviewed digest")
+sys.argv = [path] + sys.argv[3:]
+exec(compile(source, path, "exec"), {"__name__": "__main__", "__file__": path})
+' "$package_root/package/install_measurement_launcher.py" REVIEWED-INSTALLER-SHA256 \
+  install --uid NUMERIC-ORDINARY-UID \
+  --authority 'REVIEWED-STANDING-RESOURCE-OWNER-DECISION' \
+  --package-sha256 PRINTED-PACKAGE-DIGEST
+```
+
+Verify the new installation as the ordinary user before any workload:
+
+```sh
+sudo -n /usr/local/libexec/emuella-measurement/measurement_launcher.py status
+sha256sum /usr/local/libexec/emuella-measurement/manifest.json \
+  /usr/local/libexec/emuella-measurement/*.py
+/usr/bin/python3 -I /usr/local/libexec/emuella-measurement/measurement_reservation.py inspect
+```
+
+`status` reports `state: "unused"`, the manifest digest equals the package
+digest, each source digest equals the manifest, and `inspect` passes. The retired
+directories keep the previous sources, policy, every lease receipt and any
+retained orphaned record. The previous installation's receipts do not qualify a
+lease under the new one.
 
 To revoke the capability, an administrator first stops and verifies any active
 lease, then removes only `/etc/sudoers.d/emuella-measurement` and runs `visudo -c`.

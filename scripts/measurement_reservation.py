@@ -38,6 +38,10 @@ LEASE = 10800  # Includes setup; the separate study observation cap remains 7200
 POLICY = ('scaling_driver', 'scaling_governor', 'energy_performance_preference',
           'scaling_min_freq', 'scaling_max_freq')
 SCHEMA = 'measurement-stability-reservation/v1'
+# Admitted releases (evidence in docs/measurement-reservation.md): neither has an
+# exclusive-mask unit property or writes cpuset.cpus.exclusive, and both accept
+# the transient-unit properties used by start(). Any other release fails closed.
+SYSTEMD_RELEASES = (261, 262)
 
 
 def select_condition(condition):
@@ -144,9 +148,17 @@ def snapshot():
             'root_controllers': read(CG / 'cgroup.subtree_control')}
 
 
+def systemd_release():
+    # First line: 'systemd 262 (262-1-arch)'. Anything unparsable fails closed.
+    fields = command('/usr/bin/systemctl', '--version').split()
+    if len(fields) < 2 or fields[0] != 'systemd' or not fields[1].isdigit():
+        raise ValueError('unrecognised systemd version report')
+    return int(fields[1])
+
+
 def inspect():
-    if int(command('/usr/bin/systemctl', '--version').split()[1]) != 261:
-        raise ValueError('this bounded helper supports systemd 261 only')
+    if systemd_release() not in SYSTEMD_RELEASES:
+        raise ValueError('this bounded helper supports systemd 261 and 262 only')
     if cpus(read(SYS / 'online')) != set(range(32)):
         raise ValueError('expected exactly CPUs 0-31 online')
     for c in range(16):
@@ -285,7 +297,7 @@ def configure(state):
         raise ValueError('expected empty top-level delegated service')
     state['invocation'] = command('/usr/bin/systemctl', 'show', state['unit'], '-p', 'InvocationID', '--value')
     save(state)
-    # systemd 261 has no exclusive-mask property and does not write this field.
+    # systemd 261 and 262 have no exclusive-mask property and do not write this field.
     # This single documented delegation-boundary exception is admin-owned here;
     # all other raw settings are strictly below the delegated unit.
     mutate(state, group / 'cpuset.cpus.exclusive', mask(RESERVED))

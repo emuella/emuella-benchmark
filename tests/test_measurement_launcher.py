@@ -211,6 +211,43 @@ class LauncherTests(unittest.TestCase):
             l.dispatch('start', module, {'uid': 3000}, {'hash': 'one'}, 'locator')
         self.assertEqual(module.start.call_count, 1)
 
+    def test_refused_inspection_leaves_orphaned_intent_until_owner_retains_it(self):
+        # A refusal inside start() before the lease directory exists (here the
+        # version gate) leaves only the intent record: no journal, no unit and
+        # no host write. Every gateway action then fails closed on that record.
+        cgroup = self.root / 'fake-cgroup'
+        cgroup.mkdir()
+        refused = ValueError('this bounded helper supports systemd 261 only')
+        module = types.SimpleNamespace(CG=cgroup, atomic=r.atomic, start=Mock(side_effect=refused))
+        with self.assertRaisesRegex(ValueError, '261 only'):
+            l.dispatch('start', module, {'uid': 3000}, {'hash': 'one'}, 'locator')
+        record = self.state / 'current.json'
+        orphan = json.loads(record.read_text())['lease_id']
+        self.assertFalse((self.state / 'leases' / orphan).exists())
+        for action in ('status', 'verify', 'stop', 'start'):
+            with self.subTest(action=action), self.assertRaises(FileNotFoundError):
+                l.dispatch(action, module, {'uid': 3000}, {'hash': 'one'}, 'locator')
+        self.assertEqual(module.start.call_count, 1)
+        # The owner's documented procedure: confirm the preconditions, then
+        # rename the record to its retained name without deleting or editing it.
+        retained = self.state / ('orphaned-intent-' + orphan + '.json')
+        original = record.read_bytes()
+        os.rename(record, retained)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            l.dispatch('status', module, {'uid': 3000}, {'hash': 'one'})
+        self.assertEqual(json.loads(output.getvalue())['state'], 'unused')
+        # The next start takes a fresh identity and leaves the retained record intact.
+        module.start = Mock()
+        module.load = Mock(side_effect=lambda: {'id': module.ROOT.name, 'unit': 'owned.service',
+                                                'expires_epoch': 1, 'installation': {'hash': 'two'}})
+        with contextlib.redirect_stdout(io.StringIO()):
+            l.dispatch('start', module, {'uid': 3000}, {'hash': 'two'}, 'locator')
+        module.start.assert_called_once_with(3000, 'locator', installation={'hash': 'two'})
+        self.assertNotEqual(module.ROOT.name, orphan)
+        self.assertEqual(json.loads(record.read_text())['lease_id'], module.ROOT.name)
+        self.assertEqual(retained.read_bytes(), original)
+
     def test_old_boot_admits_only_bound_successful_terminal_receipt(self):
         module, state, root = self.journal(boot='old')
         with self.assertRaises(FileNotFoundError):
