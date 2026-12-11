@@ -371,6 +371,198 @@
         "coding": "classic"
       },
       "threads": 8
+    },
+    {
+      "id": "mansfield-rgb8-region-2048-t1",
+      "image": {
+        "components": 3,
+        "height": 2752,
+        "precision": 8,
+        "signed": false,
+        "width": 4851
+      },
+      "input": {
+        "path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-RGB8-style0.j2k",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-RGB8-style0.j2k"
+        },
+        "sha256": "7597ea19ecbae88a95afb53941291c3bd601c8340e8e5117cf6943905724fbbc"
+      },
+      "operation": "decode",
+      "output": {
+        "colour": "native",
+        "container": "j2k",
+        "image": {
+          "components": 3,
+          "height": 2048,
+          "precision": 8,
+          "signed": false,
+          "width": 2048
+        },
+        "layout": "interleaved",
+        "lossless": true,
+        "minimum_psnr_db": null,
+        "reduction": 0,
+        "region": {
+          "height": 2048,
+          "width": 2048,
+          "x": 1401,
+          "y": 352
+        }
+      },
+      "reference": {
+        "path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-RGB8-style0-region-1401-352-2048x2048.raw",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-RGB8-style0-region-1401-352-2048x2048.raw"
+        },
+        "sha256": "11bf4ee7f15f6d9a50628a9116b980c449d0b5b1d39b1bc1c2a4865b14be76bb"
+      },
+      "settings": {
+        "access": "decode",
+        "coding": "classic"
+      },
+      "threads": 1
+    },
+    {
+      "id": "mansfield-rgb8-region-2048-t8",
+      "image": {
+        "components": 3,
+        "height": 2752,
+        "precision": 8,
+        "signed": false,
+        "width": 4851
+      },
+      "input": {
+        "path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-RGB8-style0.j2k",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-RGB8-style0.j2k"
+        },
+        "sha256": "7597ea19ecbae88a95afb53941291c3bd601c8340e8e5117cf6943905724fbbc"
+      },
+      "operation": "decode",
+      "output": {
+        "colour": "native",
+        "container": "j2k",
+        "image": {
+          "components": 3,
+          "height": 2048,
+          "precision": 8,
+          "signed": false,
+          "width": 2048
+        },
+        "layout": "interleaved",
+        "lossless": true,
+        "minimum_psnr_db": null,
+        "reduction": 0,
+        "region": {
+          "height": 2048,
+          "width": 2048,
+          "x": 1401,
+          "y": 352
+        }
+      },
+      "reference": {
+        "path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-RGB8-style0-region-1401-352-2048x2048.raw",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-RGB8-style0-region-1401-352-2048x2048.raw"
+        },
+        "sha256": "11bf4ee7f15f6d9a50628a9116b980c449d0b5b1d39b1bc1c2a4865b14be76bb"
+      },
+      "settings": {
+        "access": "decode",
+        "coding": "classic"
+      },
+      "threads": 8
+    },
+    {
+      "id": "mansfield-pan16-reduced-1-t1",
+      "image": {
+        "components": 1,
+        "height": 2752,
+        "precision": 16,
+        "signed": false,
+        "width": 4851
+      },
+      "input": {
+        "path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-PAN16-style0.j2k",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-PAN16-style0.j2k"
+        },
+        "sha256": "edc93d3ed08b4c3e8ee5a619079d3995f6416dc65874ecf767b14761390ee713"
+      },
+      "operation": "decode",
+      "output": {
+        "colour": "native",
+        "container": "j2k",
+        "image": {
+          "components": 1,
+          "height": 1376,
+          "precision": 16,
+          "signed": false,
+          "width": 2426
+        },
+        "layout": "interleaved",
+        "lossless": true,
+        "minimum_psnr_db": null,
+        "reduction": 1
+      },
+      "reference": {
+        "path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-PAN16-style0-reduced-1.raw",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-PAN16-style0-reduced-1.raw"
+        },
+        "sha256": "7fa80c5f28bb494100f1bf1c5f9c39a18a087d9f5731254c9233dbed853fd92f"
+      },
+      "settings": {
+        "access": "decode",
+        "coding": "classic"
+      },
+      "threads": 1
+    },
+    {
+      "id": "mansfield-pan16-reduced-1-t8",
+      "image": {
+        "components": 1,
+        "height": 2752,
+        "precision": 16,
+        "signed": false,
+        "width": 4851
+      },
+      "input": {
+        "path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-PAN16-style0.j2k",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500-PAN16-style0.j2k"
+        },
+        "sha256": "edc93d3ed08b4c3e8ee5a619079d3995f6416dc65874ecf767b14761390ee713"
+      },
+      "operation": "decode",
+      "output": {
+        "colour": "native",
+        "container": "j2k",
+        "image": {
+          "components": 1,
+          "height": 1376,
+          "precision": 16,
+          "signed": false,
+          "width": 2426
+        },
+        "layout": "interleaved",
+        "lossless": true,
+        "minimum_psnr_db": null,
+        "reduction": 1
+      },
+      "reference": {
+        "path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-PAN16-style0-reduced-1.raw",
+        "provenance": {
+          "store_path": "rareplanes-expanded-v1/engine-route-p4-partial-references-v2/94_104001000B823500-PAN16-style0-reduced-1.raw"
+        },
+        "sha256": "7fa80c5f28bb494100f1bf1c5f9c39a18a087d9f5731254c9233dbed853fd92f"
+      },
+      "settings": {
+        "access": "decode",
+        "coding": "classic"
+      },
+      "threads": 8
     }
   ],
   "environment_tags": {
@@ -381,5 +573,5 @@
   "max_observation_seconds": 7200,
   "name": "engine-route-p4-prepared-family-retirement",
   "schema": "emuella-fixed-pair-protocol/v1",
-  "timeout_ms": 20000
+  "timeout_ms": 14000
 }

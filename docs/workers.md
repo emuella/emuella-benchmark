@@ -197,6 +197,28 @@ digest is a bit-identity receipt across batches and builds: the
 [fixed-pair runner](comparisons.md#fixed-pair-protocols) compares it across both
 sides of a pair. It identifies decoded samples that the response never carries.
 
+### Derivative partial references
+
+`emuella-worker --export-reference CASE NEW_REFERENCE` writes the reference
+that a region or reduced `decode` endpoint compares against, when no approved
+product holds one. `CASE` is a JSON decode case in the request's case form; the
+worker validates it as a lossless decode of a declared input with no
+reference, native colour, a `j2k` container, `classic` coding, the `decode`
+access, no other setting and a region or a reduction. It refuses any other case
+before it writes. The worker checks the input as a batch does (codestream
+validation, the declared geometry and the coding), then decodes the request
+through `SourceDecoder`, which serves every partial request on the general
+Part 1 path alone and never through a profile-scoped route, and checks the
+declared output geometry. It also runs the routed `decode_partial` of the same
+request, whose output is compared and discarded. It then creates
+`NEW_REFERENCE` exclusively, leaving any existing path untouched, writes the
+general path's output and prints one JSON summary: the reference's SHA-256 and
+size, the general path, the route that the routed call took and whether its
+output is identical. A routed mismatch is reported, not refused, so the
+caller decides; the reference is always the general path's output.
+[`retirement_register.py references`](engine-route-retirement.md) drives this
+entry point for the retirement register; it is not part of a timed batch.
+
 OpenJPH supports exactly one requested thread because this CLI exposes no thread
 budget control. Its worker requires an existing explicitly authorised derivative
 store through `EMUELLA_BENCHMARK_DERIVATIVE_STORE`. Set this only when the input's
