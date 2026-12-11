@@ -234,9 +234,11 @@ Native workers report observed Linux `/proc/self/status` `VmHWM` in bytes. This
 is the peak RSS of the entire batch process, including setup and verification;
 it is not a codec-only peak allocation measurement. The headline cross-check
 of a non-default decode access runs after RSS is read, so it never raises the
-reported peak. The peak does include the loaded reference and every buffer
-held for verification, such as the planar access's interleaved copy, so a
-peak-RSS ratio compares whole batch processes, not codec allocations alone. OpenJPH leaves RSS absent
+reported peak. The peak does include the reference, held as 32-bit samples,
+and every buffer held for verification after the timed call: a 32-bit
+expansion of the output and, for the planar access, an interleaved copy. These
+can exceed the codec's own working set and so set the peak, so a peak-RSS
+ratio compares whole batch processes, not codec allocations alone. OpenJPH leaves RSS absent
 because the wrapper's peak would not measure its codec child.
 
 Diagnostic Emuella requests perform a separate prepared Part 1 decode after the

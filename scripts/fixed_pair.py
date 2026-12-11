@@ -404,7 +404,12 @@ def assess(output, execution=None):
 
 
 def retirement(result, comparison):
-    """Decision 0007 on every endpoint, with the workspace helper's dispositions."""
+    """Decision 0007 on every endpoint, with the workspace helper's dispositions.
+
+    One difference is deliberate: an endpoint whose relative interval is
+    undefined (`inconclusive`) is `ineligible`, a failed attempt under this
+    protocol, where the helper reports invalid evidence.
+    """
     def finish(disposition, *reasons):
         result["disposition"] = disposition
         result["reasons"] = list(reasons)

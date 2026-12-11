@@ -65,12 +65,18 @@ further attempt.
   otherwise not `ok` leaves its endpoint without a bit-identity receipt and
   blocks the attempt. The result counts each status per side and endpoint and
   names a timed-out side apart from a failed one.
-- **Memory.** Peak RSS is the batch process's `VmHWM`. It includes the loaded
-  reference and every verification buffer: the decoded output, and for the
-  planar access the interleaved copy. The reference alone is about 40 MB for
-  RGB8. These fixed costs are the same on both sides, so the 110% ratio of
-  whole-process peaks is less sensitive to a codec-only change than a ratio of
-  codec allocations would be. This is the quantity decision 0007 measures.
+- **Memory.** Peak RSS is the batch process's `VmHWM`, which includes the
+  loaded reference and every verification buffer. The worker holds the
+  reference as 32-bit samples, about 160 MB for RGB8 and 10 MB for RGB16.
+  After the timed call, verification adds a 32-bit expansion of the output and,
+  for the planar access, an interleaved copy. On the RGB8 planar (R12)
+  endpoint about 400 MB is then live, against about 200 MB plus the codec's
+  working set during the call, so the peak is set during verification unless
+  the codec needs more than about 200 MB. That endpoint's memory receipt
+  therefore detects codec growth only above roughly 240 MB and does not show
+  codec-memory parity; on the RGB16 endpoints growth below about 10 MB is
+  masked in the same way. This is the whole-process quantity decision 0007
+  measures, and the thresholds are unchanged.
 
 ## Admission and session caps
 
