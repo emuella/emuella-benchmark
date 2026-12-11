@@ -262,30 +262,73 @@ fn ht_lossy_accesses_match_the_headline_decode() {
 
 #[test]
 fn diagnostics_name_the_headline_and_first_window_routes() {
+    // Each authored case writes its assets under its own directory.
     let temp = tempfile::tempdir().unwrap();
-    let base = classic(temp.path(), 3, 8);
-    for (access, window) in ACCESSES {
-        let response = invoke_with(temp.path(), with_access(base.clone(), access, window), true);
+    let ht_temp = tempfile::tempdir().unwrap();
+    let classic = classic(temp.path(), 3, 8);
+    let ht = ht_lossy(ht_temp.path(), 3);
+    let cases = ACCESSES
+        .iter()
+        .map(|(access, window)| (classic.clone(), *access, *window))
+        .chain(
+            [("decode", None), ("workspace_window_sequence", Some(32))]
+                .into_iter()
+                .map(|(access, window)| (ht.clone(), access, window)),
+        );
+    for (base, access, window) in cases {
+        let coding = base.settings["coding"].clone();
+        let response = invoke_with(temp.path(), with_access(base, access, window), true);
         // The worker fails the request unless the routed headline output
         // matches this recorded digest.
         output(&response, access);
-        let observed = &response.diagnostics["observations"];
+        // Routes sit beside `unsupported_reason` when the prepared diagnostic
+        // decode is unsupported, as for HT, and under `observations` otherwise.
+        let observed = response
+            .diagnostics
+            .get("observations")
+            .cloned()
+            .unwrap_or_else(|| serde_json::to_value(&response.diagnostics).unwrap());
         assert!(
             observed["headline_route"]
                 .as_str()
                 .is_some_and(|r| !r.is_empty()),
-            "{access}: {observed}"
+            "{coding} {access}: {observed}"
         );
         assert_eq!(
             observed["first_window_route"].is_string(),
             window.is_some(),
-            "{access}: {observed}"
+            "{coding} {access}: {observed}"
         );
     }
     // Timed requests carry no route observation.
-    let response = invoke(temp.path(), with_access(base, "decode", None));
+    let response = invoke(temp.path(), with_access(classic, "decode", None));
     assert!(!response.diagnostics.contains_key("observations"));
     assert!(!response.diagnostics.contains_key("headline_route"));
+}
+
+#[test]
+fn every_call_runs_on_an_ordinary_thread_with_the_global_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    for (threads, access, window) in [
+        (1, "decode", None),
+        (8, "decode", None),
+        (8, "decode_into", None),
+        (8, "indexed_window_walk", Some(32)),
+        (3, "workspace_window_sequence", Some(32)),
+    ] {
+        let mut c = with_access(classic(temp.path(), 3, 8), access, window);
+        c.threads = threads;
+        let response = invoke(temp.path(), c);
+        assert_eq!(
+            response.diagnostics["execution_context"],
+            json!({
+                "kind": "direct_global",
+                "global_threads": threads,
+                "caller_in_rayon_pool": false,
+            }),
+            "{threads} {access}"
+        );
+    }
 }
 
 #[test]

@@ -533,10 +533,18 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             return Err("input coding family differs from requested coding".into());
         }
     }
-    let pool = rayon::ThreadPoolBuilder::new()
+    // Each batch is a fresh process with one request. The process-global pool
+    // carries the thread budget and this ordinary thread issues every codec
+    // call, so the codec's parallel paths are not behind a nested-pool guard.
+    rayon::ThreadPoolBuilder::new()
         .num_threads(usize::from(c.threads))
-        .build()
+        .build_global()
         .map_err(|e| e.to_string())?;
+    let execution_context = serde_json::json!({
+        "kind": "direct_global",
+        "global_threads": rayon::current_num_threads(),
+        "caller_in_rayon_pool": rayon::current_thread_index().is_some(),
+    });
     let info = codec::ImageInfo::new(
         c.image.width,
         c.image.height,
@@ -597,7 +605,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         .map_err(error)
     };
     let mut digests = vec![];
-    let mut result = pool.install(|| {
+    let mut result = {
         if c.operation == Operation::Encode {
             run_samples(r, encode, |stream| {
                 let len = stream.len() as u64;
@@ -644,7 +652,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                 _ => Err("windowed access lacks its window".into()),
             }
         }
-    })?;
+    }?;
     // Peak RSS was observed above; the headline cross-check below is outside it.
     let decode_output = if c.operation == Operation::Decode {
         let Some(digest) = digests.first().cloned() else {
@@ -654,7 +662,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             return Err("decoded output changed between samples".into());
         }
         let headline_verified = access != Access::Decode;
-        if headline_verified && sha256(&pool.install(|| decode(&input, c))?) != digest {
+        if headline_verified && sha256(&decode(&input, c)?) != digest {
             return Err(format!(
                 "{} output differs from headline decode",
                 access.name()
@@ -671,17 +679,17 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     };
     if r.diagnostic {
         let stream = if c.operation == Operation::Encode {
-            pool.install(encode)?
+            encode()?
         } else {
             input
         };
         if let Some(record) = &decode_output {
             let digest = record["sha256"].as_str().ok_or("missing decode digest")?;
-            let observed = pool.install(|| routes(&stream, c, window, digest))?;
+            let observed = routes(&stream, c, window, digest)?;
             result.diagnostics.extend(observed);
         }
         let started = Instant::now();
-        match pool.install(|| codec::prepare_part1_decode(&stream, &partial(c))) {
+        match codec::prepare_part1_decode(&stream, &partial(c)) {
             Ok(plan) => {
                 result.diagnostics.insert(
                     "preparation_ns".into(),
@@ -705,14 +713,12 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                 };
                 let mut workspace = codec::Part1DecodeWorkspace::new();
                 let started = Instant::now();
-                let counters = pool.install(|| {
-                    codec::execute_prepared_part1_decode(
-                        &plan,
-                        &mut target,
-                        &mut workspace,
-                        &codec::Part1ExecutionOptions::default().with_collect_work_counters(true),
-                    )
-                });
+                let counters = codec::execute_prepared_part1_decode(
+                    &plan,
+                    &mut target,
+                    &mut workspace,
+                    &codec::Part1ExecutionOptions::default().with_collect_work_counters(true),
+                );
                 let execution_ns = started.elapsed().as_nanos() as u64;
                 match counters {
                     Ok(work) => {
@@ -724,7 +730,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                             },
                             &c.output.image,
                         )?;
-                        if diagnostic_pixels != pool.install(|| decode(&stream, c))? {
+                        if diagnostic_pixels != decode(&stream, c)? {
                             return Err(
                                 "diagnostic prepared output differs from headline decode".into()
                             );
@@ -787,6 +793,9 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     if let Some(value) = decode_output {
         result.diagnostics.insert("decode_output".into(), value);
     }
+    result
+        .diagnostics
+        .insert("execution_context".into(), execution_context);
     Ok(result)
 }
 fn main() {

@@ -30,9 +30,10 @@ MANSFIELD = "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/st
 MANSFIELD_REFERENCE = "rareplanes-expanded-v1/prepared-final/94_104001000B823500"
 VEGAS = "spacenet-psrgb16-v1/lossy-vegas-candidate/representation/payload.j2c"
 VEGAS_REFERENCE = "spacenet-psrgb16-v1/prepared-candidate/RGB-PanSharpen_AOI_2_Vegas_img1454.raw"
-# Lossy Vegas output is checked against its prepared source; this floor only
-# rejects a broken decode and makes no quality claim.
-VEGAS_PSNR_FLOOR_DB = 40.0
+# Lossy Vegas output is checked against its prepared source. Against the 16-bit
+# peak, an all-zero decode of these 11-bit data scores about 43 dB; this floor
+# makes no quality claim, and bit identity guards the comparison.
+VEGAS_PSNR_FLOOR_DB = 60.0
 PRODUCTS = {
     "pan16": (MANSFIELD + "-PAN16-style0.j2k", MANSFIELD_REFERENCE + "/PAN16.raw", 4851, 2752, 1, 16),
     "rgb8": (MANSFIELD + "-RGB8-style0.j2k", MANSFIELD_REFERENCE + "/RGB8.raw", 4851, 2752, 3, 8),
