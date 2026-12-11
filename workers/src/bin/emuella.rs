@@ -1,7 +1,8 @@
 use emuella_benchmark::contract::*;
 use emuella_benchmark_workers::*;
 use emuella_j2k as codec;
-use emuella_j2k_codestream as diagnostic;
+use sha2::{Digest, Sha256};
+use std::time::Instant;
 
 fn error(e: codec::J2kError) -> String {
     if let codec::J2kError::Unsupported { detail, .. } = &e
@@ -22,22 +23,25 @@ fn error(e: codec::J2kError) -> String {
     }
 }
 fn partial(c: &Case) -> codec::PartialDecodeOptions {
-    codec::PartialDecodeOptions {
-        region: c.output.region.as_ref().map(|r| codec::Region {
+    codec::PartialDecodeOptions::default()
+        .with_region(c.output.region.as_ref().map(|r| codec::Region {
             x: r.x,
             y: r.y,
             width: r.width,
             height: r.height,
-        }),
-        resolution: if c.output.reduction == 0 {
+        }))
+        .with_resolution(if c.output.reduction == 0 {
             codec::ResolutionLevel::Full
         } else {
             codec::ResolutionLevel::Reduced {
                 discard_levels: c.output.reduction,
             }
-        },
-        ..Default::default()
-    }
+        })
+}
+fn full_options() -> codec::DecodeOptions {
+    codec::DecodeOptions::default()
+        .with_mode(codec::DecodeMode::Components)
+        .with_target_layout(codec::ComponentLayout::Interleaved)
 }
 fn pixels(image: codec::Image, expected: &ImageSpec) -> Result<Vec<u8>> {
     let info = &image.info;
@@ -73,17 +77,343 @@ fn decode(bytes: &[u8], c: &Case) -> Result<Vec<u8>> {
     let image = if c.output.region.is_some() || c.output.reduction != 0 {
         codec::decode_partial(bytes, &partial(c))
     } else {
-        codec::decode(
-            bytes,
-            &codec::DecodeOptions {
-                mode: codec::DecodeMode::Components,
-                target_layout: codec::ComponentLayout::Interleaved,
-                ..Default::default()
-            },
-        )
+        codec::decode(bytes, &full_options())
     }
     .map_err(error)?;
     pixels(image, &c.output.image)
+}
+/// A declared decode access. Every access other than `decode` is verified
+/// against the headline decode of the same case, outside timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// `decode`, or `decode_partial` for a region or reduction.
+    Decode,
+    /// Whole-image `decode_into` caller-owned interleaved storage.
+    DecodeInto,
+    /// One `Part1SourceIndex` and reused `Part1DecodeWorkspace` serving a
+    /// declared grid of one-component windows, as an indexed block reader does.
+    IndexedWindowWalk,
+    /// `decode_partial_into_with_workspace` over a declared window grid with
+    /// one reused `Part1DecodeWorkspace`.
+    WorkspaceWindowSequence,
+}
+impl Access {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Decode => "decode",
+            Self::DecodeInto => "decode_into",
+            Self::IndexedWindowWalk => "indexed_window_walk",
+            Self::WorkspaceWindowSequence => "workspace_window_sequence",
+        }
+    }
+}
+fn access(c: &Case) -> Result<(Access, Option<u32>)> {
+    if c.operation == Operation::Encode
+        && (c.settings.contains_key("access") || c.settings.contains_key("window"))
+    {
+        return Err("unsupported access or window setting for encode".into());
+    }
+    let access = match string(c, "access", "decode")? {
+        "decode" => Access::Decode,
+        "decode_into" => Access::DecodeInto,
+        "indexed_window_walk" => Access::IndexedWindowWalk,
+        "workspace_window_sequence" => Access::WorkspaceWindowSequence,
+        other => return Err(format!("unsupported decode access {other}")),
+    };
+    let windowed = matches!(
+        access,
+        Access::IndexedWindowWalk | Access::WorkspaceWindowSequence
+    );
+    let window = match (windowed, c.settings.get("window")) {
+        (true, Some(value)) => Some(
+            value
+                .as_u64()
+                .filter(|window| (1..=65536).contains(window))
+                .ok_or("window must be an integer in 1..=65536")? as u32,
+        ),
+        (true, None) => {
+            return Err(format!(
+                "unsupported {} without an explicit window",
+                access.name()
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(format!("unsupported window setting for {}", access.name()));
+        }
+        (false, None) => None,
+    };
+    if access != Access::Decode && c.output.reduction != 0 {
+        return Err(format!("unsupported {} with reduction", access.name()));
+    }
+    if access == Access::DecodeInto && c.output.region.is_some() {
+        return Err("unsupported decode_into region: whole-image only".into());
+    }
+    Ok((access, window))
+}
+/// The declared area: the output region, or the whole image.
+fn area(c: &Case) -> codec::Region {
+    c.output.region.as_ref().map_or(
+        codec::Region {
+            x: 0,
+            y: 0,
+            width: c.image.width,
+            height: c.image.height,
+        },
+        |r| codec::Region {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        },
+    )
+}
+/// The declared window sequence: the image-anchored `window` grid over the
+/// area, row-major. The area must follow that grid, so that every window is
+/// one whole grid cell clipped only by the image edge.
+fn windows(c: &Case, window: u32) -> Result<Vec<codec::Region>> {
+    let area = area(c);
+    let aligned = |start: u32, extent: u32, limit: u32| {
+        start.is_multiple_of(window)
+            && (extent.is_multiple_of(window) || start.checked_add(extent) == Some(limit))
+    };
+    let (Some(right), Some(bottom)) = (
+        area.x.checked_add(area.width),
+        area.y.checked_add(area.height),
+    ) else {
+        return Err("window area overflows".into());
+    };
+    if !aligned(area.x, area.width, c.image.width) || !aligned(area.y, area.height, c.image.height)
+    {
+        return Err(
+            "unsupported window area: it must follow the image-anchored window grid".into(),
+        );
+    }
+    let mut sequence = vec![];
+    for y in (area.y..bottom).step_by(window as usize) {
+        for x in (area.x..right).step_by(window as usize) {
+            sequence.push(codec::Region {
+                x,
+                y,
+                width: window.min(right - x),
+                height: window.min(bottom - y),
+            });
+        }
+    }
+    Ok(sequence)
+}
+/// Copy `samples` (`components_in` interleaved per pixel, rows of `window.width`)
+/// into interleaved `output` at `window`, starting at output component `first`.
+fn place(
+    output: &mut [u8],
+    c: &Case,
+    window: &codec::Region,
+    samples: &[u8],
+    components_in: usize,
+    first: usize,
+) {
+    let spec = &c.output.image;
+    let bytes = usize::from(spec.precision / 8);
+    let components = usize::from(spec.components);
+    let origin = area(c);
+    let pixel_in = components_in * bytes;
+    for row in 0..window.height as usize {
+        let source =
+            &samples[row * window.width as usize * pixel_in..][..window.width as usize * pixel_in];
+        let y = (window.y - origin.y) as usize + row;
+        let start = (y * spec.width as usize + (window.x - origin.x) as usize) * components * bytes;
+        if components_in == components {
+            output[start..start + source.len()].copy_from_slice(source);
+        } else {
+            for (pixel, value) in source.chunks_exact(pixel_in).enumerate() {
+                let at = start + pixel * components * bytes + first * bytes;
+                output[at..at + pixel_in].copy_from_slice(value);
+            }
+        }
+    }
+}
+fn output_buffer(c: &Case) -> Result<Vec<u8>> {
+    Ok(vec![
+        0_u8;
+        c.output
+            .image
+            .byte_count()
+            .ok_or("output byte count overflows")?
+    ])
+}
+/// Caller storage for `decode_into`, written before timing so that first-touch
+/// page faults fall outside the timed call.
+fn touched_output_buffer(c: &Case) -> Result<Vec<u8>> {
+    // `black_box` hides the zeroed allocation, so the fill is a real write.
+    let mut output = std::hint::black_box(output_buffer(c)?);
+    output.fill(0);
+    Ok(output)
+}
+fn expected_format(spec: &ImageSpec) -> codec::SampleFormat {
+    if spec.precision == 8 {
+        codec::SampleFormat::U8
+    } else {
+        codec::SampleFormat::U16_LE
+    }
+}
+/// The caller's sizing step for whole-image `decode_into`, outside timing.
+fn decode_into_info(input: &[u8], c: &Case) -> Result<codec::ImageInfo> {
+    let shape = codec::decode_shape(input, &full_options()).map_err(error)?;
+    let spec = &c.output.image;
+    if shape.width != spec.width
+        || shape.height != spec.height
+        || shape.output_components != spec.components
+        || shape.sample_format != expected_format(spec)
+    {
+        return Err("decode_into shape differs from requested semantics".into());
+    }
+    codec::ImageInfo::new(
+        shape.width,
+        shape.height,
+        shape.output_components,
+        shape.sample_format,
+        shape.color_model,
+        codec::ComponentLayout::Interleaved,
+    )
+    .map_err(error)
+}
+fn decode_into(input: &[u8], info: &codec::ImageInfo, mut output: Vec<u8>) -> Result<Vec<u8>> {
+    let stride_bytes = info.width as usize
+        * usize::from(info.components)
+        * usize::from(info.sample_format.bits_per_sample / 8);
+    codec::decode_into(
+        input,
+        &mut codec::ImageViewMut::Interleaved {
+            info,
+            samples: &mut output,
+            stride_bytes,
+        },
+        &full_options(),
+    )
+    .map_err(error)?;
+    Ok(output)
+}
+/// One fresh index and workspace per sample, then every component's windows
+/// in turn, one prepared single-component request each, as a block reader
+/// fetches one band's blocks.
+fn indexed_window_walk(input: &[u8], c: &Case, sequence: &[codec::Region]) -> Result<Vec<u8>> {
+    let spec = &c.output.image;
+    let bytes = usize::from(spec.precision / 8);
+    let mut output = output_buffer(c)?;
+    let index = codec::Part1SourceIndex::new(codec::SliceSource::new(input)).map_err(error)?;
+    let mut workspace = codec::Part1DecodeWorkspace::new();
+    for component in 0..spec.components {
+        for window in sequence {
+            let prepared = index
+                .prepare(codec::Part1ComponentDecodeRequest {
+                    component_indices: &[component],
+                    region: codec::TileRegionRequest {
+                        x: window.x,
+                        y: window.y,
+                        width: window.width,
+                        height: window.height,
+                    },
+                    discard_levels: 0,
+                    max_layers: None,
+                })
+                .map_err(error)?;
+            let info = prepared.info().clone();
+            let [plane] = prepared.component_info() else {
+                return Err("indexed window did not return one component".into());
+            };
+            if plane.width != window.width
+                || plane.height != window.height
+                || plane.sample_format != expected_format(spec)
+            {
+                return Err("indexed window geometry differs from requested semantics".into());
+            }
+            let stride = window.width as usize * bytes;
+            let mut samples = vec![0_u8; stride * window.height as usize];
+            {
+                let mut planes = [codec::PlaneMut::new(
+                    &mut samples,
+                    window.width,
+                    window.height,
+                    stride,
+                    plane.sample_format,
+                )
+                .map_err(error)?];
+                codec::execute_prepared_part1_decode(
+                    &prepared,
+                    &mut codec::ImageViewMut::Planar {
+                        info: &info,
+                        planes: &mut planes,
+                    },
+                    &mut workspace,
+                    &codec::Part1ExecutionOptions::default(),
+                )
+                .map_err(error)?;
+            }
+            place(&mut output, c, window, &samples, 1, usize::from(component));
+        }
+    }
+    Ok(output)
+}
+/// The caller's sizing step for the window sequence, outside timing.
+fn window_template(input: &[u8], c: &Case) -> Result<codec::ImageInfo> {
+    let info = codec::decode_partial_info(
+        input,
+        &codec::PartialDecodeOptions::default()
+            .with_region(Some(area(c)))
+            .with_target_layout(codec::ComponentLayout::Interleaved),
+    )
+    .map_err(error)?;
+    let spec = &c.output.image;
+    if info.width != spec.width
+        || info.height != spec.height
+        || info.components != spec.components
+        || info.sample_format != expected_format(spec)
+    {
+        return Err("window sequence shape differs from requested semantics".into());
+    }
+    Ok(info)
+}
+/// One fresh workspace per sample, reused by every window in turn.
+fn workspace_window_sequence(
+    input: &[u8],
+    c: &Case,
+    sequence: &[codec::Region],
+    template: &codec::ImageInfo,
+) -> Result<Vec<u8>> {
+    let components = usize::from(template.components);
+    let bytes = usize::from(template.sample_format.bits_per_sample / 8);
+    let mut output = output_buffer(c)?;
+    let mut workspace = codec::Part1DecodeWorkspace::new();
+    for window in sequence {
+        let info = codec::ImageInfo::new(
+            window.width,
+            window.height,
+            template.components,
+            template.sample_format,
+            template.color_model,
+            codec::ComponentLayout::Interleaved,
+        )
+        .map_err(error)?;
+        let stride_bytes = window.width as usize * components * bytes;
+        let mut samples = vec![0_u8; stride_bytes * window.height as usize];
+        codec::decode_partial_into_with_workspace(
+            input,
+            &mut codec::ImageViewMut::Interleaved {
+                info: &info,
+                samples: &mut samples,
+                stride_bytes,
+            },
+            &codec::PartialDecodeOptions::default()
+                .with_region(Some(*window))
+                .with_target_layout(codec::ComponentLayout::Interleaved),
+            &mut workspace,
+        )
+        .map_err(error)?;
+        place(&mut output, c, window, &samples, components, 0);
+    }
+    Ok(output)
+}
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
     if export.is_some()
@@ -101,9 +431,16 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     validate(
         r,
         Boundary::CodecOperation,
-        &["coding", "decomposition_levels", "target_bpp"],
+        &[
+            "coding",
+            "decomposition_levels",
+            "target_bpp",
+            "access",
+            "window",
+        ],
     )?;
     let c = &r.case;
+    let (access, window) = access(c)?;
     let coding = string(c, "coding", "classic")?;
     if !["classic", "ht"].contains(&coding) {
         return Err("unsupported coding family".into());
@@ -196,39 +533,33 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         match (coding, c.output.lossless) {
             ("ht", true) => codec::encode_htj2k(
                 view,
-                &codec::Htj2kEncodeOptions {
-                    decomposition_levels: levels,
-                },
+                &codec::Htj2kEncodeOptions::default().with_decomposition_levels(levels),
             ),
-            ("ht", false) => codec::encode_htj2k_lossy(
-                view,
-                &codec::Htj2kLossyEncodeOptions {
-                    bits_per_pixel: rate,
-                },
-            ),
+            ("ht", false) => {
+                codec::encode_htj2k_lossy(view, &codec::Htj2kLossyEncodeOptions::new(rate))
+            }
             _ => codec::encode(
                 view,
-                &codec::EncodeOptions {
-                    format: codec::OutputFormat::J2kCodestream,
-                    decomposition_levels: levels,
-                    transform: if c.output.lossless {
+                &codec::EncodeOptions::default()
+                    .with_format(codec::OutputFormat::J2kCodestream)
+                    .with_decomposition_levels(levels)
+                    .with_transform(if c.output.lossless {
                         codec::WaveletTransform::Reversible53
                     } else {
                         codec::WaveletTransform::Irreversible97
-                    },
-                    quality: if c.output.lossless {
+                    })
+                    .with_quality(if c.output.lossless {
                         codec::EncodeQuality::Lossless
                     } else {
                         codec::EncodeQuality::TargetRate {
                             bits_per_pixel: rate,
                         }
-                    },
-                    ..Default::default()
-                },
+                    }),
             ),
         }
         .map_err(error)
     };
+    let mut digests = vec![];
     let mut result = pool.install(|| {
         if c.operation == Operation::Encode {
             run_samples(r, encode, |stream| {
@@ -245,32 +576,74 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                 Ok((raw(&decode(&stream, c)?, &c.output.image)?, len))
             })
         } else {
-            run_samples(
-                r,
-                || decode(&input, c),
-                |bytes| Ok((raw(&bytes, &c.output.image)?, bytes.len() as u64)),
-            )
+            let record = |bytes: Vec<u8>| {
+                digests.push(sha256(&bytes));
+                Ok((raw(&bytes, &c.output.image)?, bytes.len() as u64))
+            };
+            match (access, window) {
+                (Access::Decode, _) => run_samples(r, || decode(&input, c), record),
+                (Access::DecodeInto, _) => {
+                    let info = decode_into_info(&input, c)?;
+                    run_prepared_samples(
+                        r,
+                        || touched_output_buffer(c),
+                        |output| decode_into(&input, &info, output),
+                        record,
+                    )
+                }
+                (Access::IndexedWindowWalk, Some(window)) => {
+                    let sequence = windows(c, window)?;
+                    run_samples(r, || indexed_window_walk(&input, c, &sequence), record)
+                }
+                (Access::WorkspaceWindowSequence, Some(window)) => {
+                    let sequence = windows(c, window)?;
+                    let template = window_template(&input, c)?;
+                    run_samples(
+                        r,
+                        || workspace_window_sequence(&input, c, &sequence, &template),
+                        record,
+                    )
+                }
+                _ => Err("windowed access lacks its window".into()),
+            }
         }
     })?;
+    // Peak RSS was observed above; the headline cross-check below is outside it.
+    let decode_output = if c.operation == Operation::Decode {
+        let Some(digest) = digests.first().cloned() else {
+            return Err("decode produced no verified output".into());
+        };
+        if digests.iter().any(|other| *other != digest) {
+            return Err("decoded output changed between samples".into());
+        }
+        let headline_verified = access != Access::Decode;
+        if headline_verified && sha256(&pool.install(|| decode(&input, c))?) != digest {
+            return Err(format!(
+                "{} output differs from headline decode",
+                access.name()
+            ));
+        }
+        Some(serde_json::json!({
+            "access": access.name(),
+            "sha256": digest,
+            "verified_outputs": digests.len(),
+            "headline_verified": headline_verified,
+        }))
+    } else {
+        None
+    };
     if r.diagnostic {
         let stream = if c.operation == Operation::Encode {
             pool.install(encode)?
         } else {
             input
         };
+        let started = Instant::now();
         match pool.install(|| codec::prepare_part1_decode(&stream, &partial(c))) {
             Ok(plan) => {
                 result.diagnostics.insert(
-                    "prepared_memory".into(),
-                    serde_json::json!(format!("{:?}", plan.memory_accounting())),
-                );
-                result.diagnostics.insert(
-                    "prepared_parallelism".into(),
-                    serde_json::json!(format!("{:?}", plan.execution_parallelism())),
-                );
-                result.diagnostics.insert(
-                    "preparation_timings".into(),
-                    serde_json::json!(format!("{:?}", plan.preparation_timings())),
+                    "preparation_ns".into(),
+                    serde_json::json!(started.elapsed().as_nanos() as u64),
                 );
                 let info = plan.info().clone();
                 let stride =
@@ -289,21 +662,16 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                     planes: &mut planes,
                 };
                 let mut workspace = codec::Part1DecodeWorkspace::new();
+                let started = Instant::now();
                 let counters = pool.install(|| {
-                    codec::execute_prepared_part1_decode_into_with_workspace(
+                    codec::execute_prepared_part1_decode(
                         &plan,
                         &mut target,
                         &mut workspace,
-                        diagnostic::PreparedPart1ExecutionOptions {
-                            instrumentation: diagnostic::DecodeInstrumentation::DetailedProfile,
-                            collect_tier1_work_counters: true,
-                            parallelism: diagnostic::DecodeExecutionParallelism::MaxWorkers(
-                                usize::from(c.threads),
-                            ),
-                            ..Default::default()
-                        },
+                        &codec::Part1ExecutionOptions::default().with_collect_work_counters(true),
                     )
                 });
+                let execution_ns = started.elapsed().as_nanos() as u64;
                 match counters {
                     Ok(work) => {
                         let diagnostic_pixels = pixels(
@@ -322,12 +690,25 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                         result
                             .diagnostics
                             .insert("execution_output_verified".into(), serde_json::json!(true));
-                        result.diagnostics.insert("execution_work".into(),serde_json::json!({
-                            "code_blocks_decoded":work.code_blocks_decoded,"tier1_coefficients":work.tier1_coefficients,
-                            "tier1_codeword_bytes":work.tier1_codeword_bytes,"tier1_work_counters":format!("{:?}",work.tier1_work_counters),
-                            "retained_workspace_bytes":workspace.retained_heap_bytes(),"execution_ns":work.execute_ns,
-                            "tier1_phase_workers":format!("{:?}",work.tier1_phase_workers),
-                            "executed_phase_worker_plan":format!("{:?}",work.executed_phase_worker_plan)}));
+                        result.diagnostics.insert(
+                            "execution_work".into(),
+                            serde_json::json!({
+                                "code_blocks_decoded": work.code_blocks_decoded,
+                                "tier1_coefficients": work.tier1_coefficients,
+                                "dwt_samples": work.dwt_samples,
+                                "synthesis_coefficients_loaded": work.synthesis_coefficients_loaded,
+                                "synthesis_horizontal_values": work.synthesis_horizontal_values,
+                                "synthesis_vertical_values": work.synthesis_vertical_values,
+                                "synthesis_lifting_updates": work.synthesis_lifting_updates,
+                                "synthesis_output_samples": work.synthesis_output_samples,
+                                "windowed_synthesis_component_tiles":
+                                    work.windowed_synthesis_component_tiles,
+                                "full_synthesis_component_tiles":
+                                    work.full_synthesis_component_tiles,
+                                "retained_workspace_bytes": workspace.retained_heap_bytes(),
+                                "execution_ns": execution_ns,
+                            }),
+                        );
                     }
                     Err(e) => {
                         result.diagnostics.insert(
@@ -361,6 +742,9 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         "none"
     };
     record_encode_profile(&mut result, coding, levels, mct);
+    if let Some(value) = decode_output {
+        result.diagnostics.insert("decode_output".into(), value);
+    }
     Ok(result)
 }
 fn main() {

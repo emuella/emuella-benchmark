@@ -134,6 +134,18 @@ pub fn response(r: &WorkerRequest) -> WorkerResponse {
 pub fn run_samples<T>(
     r: &WorkerRequest,
     mut operation: impl FnMut() -> Result<T>,
+    verify: impl FnMut(T) -> Result<(Vec<i32>, u64)>,
+) -> Result<WorkerResponse> {
+    run_prepared_samples(r, || Ok(()), |()| operation(), verify)
+}
+/// Like [`run_samples`], with `prepare` run before each timer starts.
+///
+/// Use it only for storage the caller of the codec owns, such as a
+/// caller-owned output buffer; codec state and scratch belong in `operation`.
+pub fn run_prepared_samples<S, T>(
+    r: &WorkerRequest,
+    mut prepare: impl FnMut() -> Result<S>,
+    mut operation: impl FnMut(S) -> Result<T>,
     mut verify: impl FnMut(T) -> Result<(Vec<i32>, u64)>,
 ) -> Result<WorkerResponse> {
     let reference_asset = r.case.reference.as_ref().unwrap_or(&r.case.input);
@@ -141,8 +153,9 @@ pub fn run_samples<T>(
     let mut result = response(r);
     let mut checks = vec![];
     for index in 0..u32::from(r.protocol.warmup) + u32::from(r.protocol.samples_per_batch) {
+        let prepared = prepare()?;
         let start = Instant::now();
-        let output = operation()?;
+        let output = operation(prepared)?;
         let elapsed = u64::try_from(start.elapsed().as_nanos()).map_err(|e| e.to_string())?;
         let (samples, bytes) = verify(output)?;
         let correctness = metrics::measure(&reference, &samples, &r.case.output.image)

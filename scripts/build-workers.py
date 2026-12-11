@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+PIN = "818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 
 def output(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()

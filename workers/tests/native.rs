@@ -259,11 +259,9 @@ fn openjpeg_reports_unsupported_diagnostics_for_encode_and_decode() {
             samples: &bytes,
             stride_bytes: c.image.width as usize,
         },
-        &emuella_j2k::EncodeOptions {
-            format: emuella_j2k::OutputFormat::J2kCodestream,
-            decomposition_levels: 2,
-            ..Default::default()
-        },
+        &emuella_j2k::EncodeOptions::default()
+            .with_format(emuella_j2k::OutputFormat::J2kCodestream)
+            .with_decomposition_levels(2),
     )
     .unwrap();
     c.reference = Some(c.input.clone());

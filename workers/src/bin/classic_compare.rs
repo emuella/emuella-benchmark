@@ -243,10 +243,9 @@ impl Request {
             } else {
                 None
             },
-            limits: codec::LosslessEncodeLimits {
-                max_working_bytes: number("max_working_bytes")?,
-                max_output_bytes: number("max_output_bytes")?,
-            },
+            limits: codec::LosslessEncodeLimits::default()
+                .with_max_working_bytes(number("max_working_bytes")?)
+                .with_max_output_bytes(number("max_output_bytes")?),
         };
         if !["emuella", "openjpeg"].contains(&r.codec.as_str())
             || !["prepare", "encode", "decode"].contains(&r.operation.as_str())
@@ -302,13 +301,11 @@ impl Request {
         .map_err(err)
     }
     fn options(&self) -> codec::EncodeOptions {
-        codec::EncodeOptions {
-            format: codec::OutputFormat::J2kCodestream,
-            decomposition_levels: 2,
-            transform: codec::WaveletTransform::Reversible53,
-            quality: codec::EncodeQuality::Lossless,
-            ..Default::default()
-        }
+        codec::EncodeOptions::default()
+            .with_format(codec::OutputFormat::J2kCodestream)
+            .with_decomposition_levels(2)
+            .with_transform(codec::WaveletTransform::Reversible53)
+            .with_quality(codec::EncodeQuality::Lossless)
     }
 }
 fn encode(r: &Request, raw: &[u8]) -> Result<Vec<u8>> {
@@ -369,11 +366,9 @@ fn decode(r: &Request, stream: &[u8]) -> Result<Vec<u8>> {
     if r.codec == "emuella" {
         let image = codec::decode(
             stream,
-            &codec::DecodeOptions {
-                mode: codec::DecodeMode::Components,
-                target_layout: codec::ComponentLayout::Interleaved,
-                ..Default::default()
-            },
+            &codec::DecodeOptions::default()
+                .with_mode(codec::DecodeMode::Components)
+                .with_target_layout(codec::ComponentLayout::Interleaved),
         )
         .map_err(err)?;
         let expected = r.info()?;

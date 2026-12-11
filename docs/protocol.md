@@ -27,6 +27,9 @@ PSNR. Lossy requests require a finite minimum PSNR. Workers must reject unsuppor
 geometry, colour, layout, thread budgets, codec settings or output semantics.
 `settings` is JSON for semantic codec parameters agreed by the adapter; there is
 no silent automatic codec-specific default conversion.
+A setting may also select a declared operation of the same output semantics,
+such as an Emuella decode `access`; the worker documents what each one times
+and rejects any it does not support.
 
 ## Executable boundary
 
@@ -84,6 +87,11 @@ PSNR is `10 log10(peak²/MSE)`; null PSNR represents infinity only for exact out
 The runner checks metric self-consistency, geometry and the lossless or minimum
 PSNR acceptance criterion. `metrics::measure`, `combine` and `read_raw` implement
 these operations for native workers.
+
+A worker may record a digest of its output in `diagnostics`; Emuella decode
+records `diagnostics.decode_output` on every successful response, diagnostic or
+not. Such a fixed fact is not a diagnostic observation and never enters timing
+inference.
 
 `output_bytes` is the encoded codestream/container size for encode and decoded
 raw output size for decode. Workers must check that output size is deterministic across measured repeats

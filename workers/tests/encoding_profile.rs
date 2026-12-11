@@ -39,11 +39,9 @@ fn classic_rgb_public_options_signal_reversible_colour_transform() {
                     samples: &samples,
                     stride_bytes: 33 * 3 * (precision / 8),
                 },
-                &EncodeOptions {
-                    format: OutputFormat::J2kCodestream,
-                    decomposition_levels,
-                    ..Default::default()
-                },
+                &EncodeOptions::default()
+                    .with_format(OutputFormat::J2kCodestream)
+                    .with_decomposition_levels(decomposition_levels),
             )
             .unwrap();
             let parsed = emuella_j2k_codestream::parse(&stream).unwrap();

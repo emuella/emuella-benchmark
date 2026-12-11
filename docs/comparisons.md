@@ -62,3 +62,40 @@ acceptance condition. Fixed counts and conservative degrees-of-freedom buckets
 remain unchanged within each route; incomplete blocks never enter inference.
 The one finite attempt was declined before launch and supplies no candidate
 performance measurements.
+
+## Fixed-pair protocols
+
+`scripts/fixed_pair.py run --benchmark HARNESS PROTOCOL BASELINE CANDIDATE OUT`
+runs a declared fixed-pair protocol through the unchanged `pair` command and
+comparator. A declaration (`emuella-fixed-pair-protocol/v1`) names the protocol,
+its endpoint register (one benchmark case per endpoint), the per-process
+`timeout_ms`, a `max_observation_seconds` window and one registered acceptance:
+
+- `route-retirement-policy/v1`: workspace decision 0007. The declaration restates
+  20 pairs, `time_upper_bound` 0.05 and `rss_percent` 110 exactly. On every
+  endpoint the 99% upper bound must be at most +5%, the candidate's peak RSS at
+  most 110% of the baseline's (integer arithmetic) with RSS observed in all 20
+  fresh processes per side, and the outputs bit-identical. The observation
+  window is at most two hours.
+- `fixed-pair-discovery/v1`: 5 to 1000 declared pairs, receipts and comparison
+  without acceptance, within a one-hour window.
+
+Every design is one sample per fresh process with no warm-up, AB/BA by pair, and
+no extra rounds, replacement or outlier removal. The runner refuses a declaration
+whose worst case, `timeout_ms` for both sides of every pair and endpoint, exceeds
+its window, before anything starts. It writes `register.json`, with the
+declaration and its digests, and `experiment.json` before the first worker
+process, with each endpoint in the shape the harness records (omitted optional
+fields filled with their defaults). It then runs the harness and, at the
+window's end or on SIGTERM, stops the harness and kills every worker process
+group it started. `result.json` carries the comparison and the receipts
+in the workspace helper's evidence shape: `frozen_register`,
+`fixed_pair_design` (the retained runs are exactly the frozen AB/BA sequence)
+and `bit_identity` per endpoint, from the `diagnostics.decode_output` digest of
+every batch on both sides. An endpoint without a digest in every batch has no
+receipt. The disposition is `eligible_for_review`, `ineligible`, `blocked`
+(missing or invalid evidence, expired window, evidence over 2 GiB) or
+`diagnostic`. `baseline_main_before_retirement`, the retirement test and review
+remain the caller's. `scripts/fixed_pair.py assess OUT` re-derives the result
+from a retained directory. The closed classic forward-5/3 wrappers keep their
+own schemas.

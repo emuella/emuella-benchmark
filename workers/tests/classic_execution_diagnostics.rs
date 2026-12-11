@@ -23,17 +23,14 @@ fn diagnostic_process_preserves_bytes_and_cannot_emit_headline_samples() {
         codec::ComponentLayout::Interleaved,
     )
     .unwrap();
-    let options = codec::EncodeOptions {
-        format: codec::OutputFormat::J2kCodestream,
-        decomposition_levels: 2,
-        transform: codec::WaveletTransform::Reversible53,
-        quality: codec::EncodeQuality::Lossless,
-        ..Default::default()
-    };
-    let limits = codec::LosslessEncodeLimits {
-        max_working_bytes: 768 * 1024 * 1024,
-        max_output_bytes: 64 * 1024 * 1024,
-    };
+    let options = codec::EncodeOptions::default()
+        .with_format(codec::OutputFormat::J2kCodestream)
+        .with_decomposition_levels(2)
+        .with_transform(codec::WaveletTransform::Reversible53)
+        .with_quality(codec::EncodeQuality::Lossless);
+    let limits = codec::LosslessEncodeLimits::default()
+        .with_max_working_bytes(768 * 1024 * 1024)
+        .with_max_output_bytes(64 * 1024 * 1024);
     for style in [0, 1] {
         let view = codec::ImageView::Interleaved {
             info: &info,
