@@ -1,0 +1,342 @@
+//! Declared decode accesses on authored inputs, each checked against the
+//! headline decode and between accesses through the reported output digest.
+use emuella_benchmark::contract::*;
+use emuella_j2k as codec;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+
+const WIDTH: u32 = 75;
+const HEIGHT: u32 = 53;
+
+fn asset(dir: &Path, name: &str, bytes: &[u8]) -> Asset {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    Asset {
+        path,
+        sha256: format!("{:x}", Sha256::digest(bytes)),
+        provenance: BTreeMap::new(),
+    }
+}
+fn samples(components: u16, precision: u8) -> Vec<u8> {
+    let count = WIDTH as usize * HEIGHT as usize * usize::from(components);
+    (0..count)
+        .flat_map(|p| {
+            let value = ((p * 977 + p * p * 3 + p / 7) & ((1_usize << precision) - 1)) as u16;
+            if precision == 8 {
+                vec![value as u8]
+            } else {
+                value.to_le_bytes().to_vec()
+            }
+        })
+        .collect()
+}
+fn info(components: u16, precision: u8) -> codec::ImageInfo {
+    codec::ImageInfo::new(
+        WIDTH,
+        HEIGHT,
+        components,
+        if precision == 8 {
+            codec::SampleFormat::U8
+        } else {
+            codec::SampleFormat::U16_LE
+        },
+        if components == 1 {
+            codec::ColorModel::Grayscale
+        } else {
+            codec::ColorModel::Rgb
+        },
+        codec::ComponentLayout::Interleaved,
+    )
+    .unwrap()
+}
+/// A decode case over an authored stream; `reference` holds the expected output.
+fn case(
+    dir: &Path,
+    stream: &[u8],
+    reference: &[u8],
+    components: u16,
+    precision: u8,
+    coding: &str,
+    lossless: bool,
+) -> Case {
+    let image = ImageSpec {
+        width: WIDTH,
+        height: HEIGHT,
+        components,
+        precision,
+        signed: false,
+    };
+    Case {
+        id: "access".into(),
+        input: asset(dir, "authored.j2k", stream),
+        reference: Some(asset(dir, "reference.raw", reference)),
+        image: image.clone(),
+        operation: Operation::Decode,
+        settings: BTreeMap::from([("coding".into(), json!(coding))]),
+        threads: 2,
+        output: OutputSemantics {
+            colour: "native".into(),
+            layout: "interleaved".into(),
+            container: "j2k".into(),
+            lossless,
+            reduction: 0,
+            region: None,
+            image,
+            minimum_psnr_db: (!lossless).then_some(1.0),
+        },
+    }
+}
+fn classic(dir: &Path, components: u16, precision: u8) -> Case {
+    let raw = samples(components, precision);
+    let stream = codec::encode(
+        codec::ImageView::Interleaved {
+            info: &info(components, precision),
+            samples: &raw,
+            stride_bytes: WIDTH as usize * usize::from(components) * usize::from(precision / 8),
+        },
+        &codec::EncodeOptions::default()
+            .with_format(codec::OutputFormat::J2kCodestream)
+            .with_decomposition_levels(2),
+    )
+    .unwrap();
+    case(dir, &stream, &raw, components, precision, "classic", true)
+}
+/// HT lossy stream; the reference is the facade's own whole-image decode.
+fn ht_lossy(dir: &Path, components: u16) -> Case {
+    let raw = samples(components, 8);
+    let stream = codec::encode_htj2k_lossy(
+        codec::ImageView::Interleaved {
+            info: &info(components, 8),
+            samples: &raw,
+            stride_bytes: WIDTH as usize * usize::from(components),
+        },
+        &codec::Htj2kLossyEncodeOptions::new(2.0),
+    )
+    .unwrap();
+    let decoded = codec::decode(
+        &stream,
+        &codec::DecodeOptions::default()
+            .with_mode(codec::DecodeMode::Components)
+            .with_target_layout(codec::ComponentLayout::Interleaved),
+    )
+    .unwrap();
+    let codec::ImageData::Interleaved(reference) = decoded.data else {
+        panic!("interleaved decode expected");
+    };
+    case(dir, &stream, &reference, components, 8, "ht", false)
+}
+fn with_access(mut c: Case, access: &str, window: Option<u32>) -> Case {
+    c.settings.insert("access".into(), json!(access));
+    if let Some(window) = window {
+        c.settings.insert("window".into(), json!(window));
+    }
+    c
+}
+fn invoke(dir: &Path, case: Case) -> WorkerResponse {
+    let request = WorkerRequest {
+        schema_version: SCHEMA_VERSION,
+        request_id: "access".into(),
+        case,
+        protocol: Protocol {
+            warmup: 1,
+            samples_per_batch: 2,
+            ..Default::default()
+        },
+        diagnostic: false,
+    };
+    let input = dir.join("request.json");
+    let output = dir.join("response.json");
+    fs::write(&input, serde_json::to_vec(&request).unwrap()).unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_emuella-worker"))
+            .arg("--request")
+            .arg(&input)
+            .arg("--response")
+            .arg(&output)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let response = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    fs::remove_file(&output).unwrap();
+    emuella_benchmark::runner::validate_response(&request, &response).unwrap();
+    response
+}
+fn output(response: &WorkerResponse, access: &str) -> String {
+    assert_eq!(response.status, WorkerStatus::Ok, "{:?}", response.message);
+    let record = &response.diagnostics["decode_output"];
+    assert_eq!(record["access"], json!(access));
+    assert_eq!(record["headline_verified"], json!(access != "decode"));
+    assert_eq!(record["verified_outputs"], json!(3));
+    record["sha256"].as_str().unwrap().to_owned()
+}
+const ACCESSES: [(&str, Option<u32>); 4] = [
+    ("decode", None),
+    ("decode_into", None),
+    ("indexed_window_walk", Some(32)),
+    ("workspace_window_sequence", Some(32)),
+];
+
+#[test]
+fn every_classic_access_matches_the_headline_decode() {
+    for (components, precision) in [(1, 8), (3, 8), (1, 16), (3, 16)] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = classic(temp.path(), components, precision);
+        let digests: Vec<_> = ACCESSES
+            .iter()
+            .map(|(access, window)| {
+                let response = invoke(temp.path(), with_access(base.clone(), access, *window));
+                assert!(response.correctness.as_ref().unwrap().exact);
+                assert!(response.peak_rss_bytes.is_some_and(|x| x > 0));
+                output(&response, access)
+            })
+            .collect();
+        let reference = fs::read(base.reference.as_ref().unwrap().path.clone()).unwrap();
+        assert!(
+            digests
+                .iter()
+                .all(|d| *d == format!("{:x}", Sha256::digest(&reference))),
+            "{components}x{precision}: {digests:?}"
+        );
+    }
+}
+
+#[test]
+fn windowed_accesses_cover_an_aligned_region_like_the_partial_decode() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut base = classic(temp.path(), 3, 8);
+    // Columns 32..75 reach the right edge; rows 0..32 are one grid row.
+    let region = Region {
+        x: 32,
+        y: 0,
+        width: WIDTH - 32,
+        height: 32,
+    };
+    let raw = samples(3, 8);
+    let crop: Vec<u8> = (0..32)
+        .flat_map(|y| {
+            let start = (y * WIDTH as usize + 32) * 3;
+            raw[start..start + (WIDTH as usize - 32) * 3].to_vec()
+        })
+        .collect();
+    base.reference = Some(asset(temp.path(), "crop.raw", &crop));
+    base.output.region = Some(region);
+    base.output.image.width = WIDTH - 32;
+    base.output.image.height = 32;
+    let digest = format!("{:x}", Sha256::digest(&crop));
+    for (access, window) in [
+        ("decode", None),
+        ("indexed_window_walk", Some(32)),
+        ("workspace_window_sequence", Some(32)),
+        ("workspace_window_sequence", Some(16)),
+    ] {
+        let response = invoke(temp.path(), with_access(base.clone(), access, window));
+        assert_eq!(output(&response, access), digest, "{access} {window:?}");
+    }
+}
+
+#[test]
+fn ht_lossy_accesses_match_the_headline_decode() {
+    for components in [1, 3] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = ht_lossy(temp.path(), components);
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(fs::read(&base.reference.as_ref().unwrap().path).unwrap())
+        );
+        for (access, window) in [
+            ("decode", None),
+            ("decode_into", None),
+            ("workspace_window_sequence", Some(32)),
+        ] {
+            let response = invoke(temp.path(), with_access(base.clone(), access, window));
+            assert!(response.correctness.as_ref().unwrap().exact);
+            assert_eq!(output(&response, access), digest, "{components} {access}");
+        }
+    }
+}
+
+#[test]
+fn undeclared_or_unaligned_accesses_are_explicitly_unsupported() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = classic(temp.path(), 1, 8);
+    let unsupported = |c: Case, why: &str| {
+        let response = invoke(temp.path(), c);
+        assert_eq!(response.status, WorkerStatus::Unsupported, "{why}");
+        assert!(response.samples_ns.is_empty() && response.correctness.is_none());
+    };
+    unsupported(
+        with_access(base.clone(), "imaginary", None),
+        "unknown access",
+    );
+    unsupported(
+        with_access(base.clone(), "indexed_window_walk", None),
+        "missing window",
+    );
+    unsupported(
+        with_access(base.clone(), "decode_into", Some(32)),
+        "window on a whole request",
+    );
+    let mut misaligned = with_access(base.clone(), "indexed_window_walk", Some(32));
+    misaligned.output.region = Some(Region {
+        x: 16,
+        y: 0,
+        width: 32,
+        height: 32,
+    });
+    misaligned.output.image.width = 32;
+    misaligned.output.image.height = 32;
+    unsupported(misaligned, "region off the window grid");
+    let mut short = with_access(base.clone(), "workspace_window_sequence", Some(32));
+    short.output.region = Some(Region {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 32,
+    });
+    short.output.image.width = 40;
+    short.output.image.height = 32;
+    unsupported(short, "region ending inside a grid cell");
+    let mut reduced = with_access(base.clone(), "decode_into", None);
+    reduced.output.reduction = 1;
+    reduced.output.image.width = WIDTH.div_ceil(2);
+    reduced.output.image.height = HEIGHT.div_ceil(2);
+    unsupported(reduced, "reduction outside decode");
+    let mut region = with_access(base.clone(), "decode_into", None);
+    region.output.region = Some(Region {
+        x: 0,
+        y: 0,
+        width: 32,
+        height: 32,
+    });
+    region.output.image.width = 32;
+    region.output.image.height = 32;
+    unsupported(region, "decode_into is whole-image only");
+    let mut encode = with_access(base, "decode", None);
+    encode.operation = Operation::Encode;
+    encode.input = encode.reference.take().unwrap();
+    encode
+        .settings
+        .insert("decomposition_levels".into(), json!(2));
+    unsupported(encode, "access on encode");
+}
+
+#[test]
+fn a_malformed_window_fails_the_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let c = with_access(classic(temp.path(), 1, 8), "indexed_window_walk", None);
+    for window in [json!(0), json!(65537), json!("32"), json!(1.5)] {
+        let mut c = c.clone();
+        c.settings.insert("window".into(), window.clone());
+        let response = invoke(temp.path(), c);
+        assert_eq!(response.status, WorkerStatus::Failed, "{window}");
+        assert!(
+            response
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("window must be")),
+            "{window}"
+        );
+    }
+}

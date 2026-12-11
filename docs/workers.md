@@ -81,8 +81,10 @@ potential credentials. These logs and environment values are local build
 evidence and may contain machine paths; do not publish them verbatim.
 
 The default Emuella source is revision
-`1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc`. Its public facade owns headline operations;
-the same pinned codestream crate exposes opt-in diagnostic instrumentation.
+`818fd2972e65bb21e34a5153a8ebd8f01b30cf9f`. Every operation, diagnostic
+included, uses the explicit public `emuella_j2k` facade and its option builders.
+The codestream crate stays pinned to the same revision for the eight-band
+profile and the classic comparison worker.
 `parallel` is enabled and each batch uses a local Rayon pool with the requested
 thread budget. This bounds available workers, without claiming that every codec
 route can use all of them. OpenJPEG receives its public thread-budget setting.
@@ -137,13 +139,51 @@ encoding profiles. Interpret compressed size and timing with that difference in
 view. Every successful encode response records its effective coding family,
 decomposition count and MCT policy in `diagnostics.encode_profile`, including
 uninstrumented runs; these are fixed profile facts, not diagnostic measurements. Decode cases accept only the
-`coding` setting: decomposition count and rate are encoder requests and must be
-removed when constructing a decode case. Unknown parameters, unsupported thread
+`coding` setting and the access settings below: decomposition count and rate
+are encoder requests and must be removed when constructing a decode case. Unknown parameters, unsupported thread
 budgets, incompatible boundaries and unsupported codec profiles return explicit
 non-success responses. Malformed inputs, digest changes, incorrect samples and
 internal execution failures return `failed`. The pinned Emuella facade flattens
 its rate-unattainable errors into three documented error-detail strings; those
 exact strings map to `unattainable_rate`, and no other error is reclassified.
+
+### Emuella decode accesses
+
+An Emuella decode case may declare `access`; encode cases and the other workers
+reject it. Every access delivers the same packed interleaved output, so its
+correctness, `output_bytes` and digest compare directly with the headline decode.
+
+| `access` | Timed operation per sample |
+|---|---|
+| `decode` (default) | `decode`, or `decode_partial` for a region or reduction |
+| `decode_into` | Whole-image `decode_into` into caller-owned interleaved storage |
+| `indexed_window_walk` | One `Part1SourceIndex` and one reused `Part1DecodeWorkspace`; for each component in turn, each window is prepared as a one-component request and executed into a freshly allocated plane, then placed in the output |
+| `workspace_window_sequence` | One reused `Part1DecodeWorkspace`; each window is decoded by `decode_partial_into_with_workspace` into a freshly allocated interleaved window, then placed in the output |
+
+The two windowed accesses require an explicit integer `window` from 1 to 65536.
+Windows form a grid anchored at the image origin, visited row by row and clipped
+at the right and bottom image edges, as the GDAL plugin reads its blocks. The
+case's region, or the whole image, must follow that grid: it starts on a window
+boundary and each extent is a multiple of `window` unless it reaches the image
+edge. `indexed_window_walk` mirrors the plugin's per-band block reads through the
+C ABI: one index and workspace for the walk, one prepared request and plane
+allocation per window. Construction of the index and workspace is inside every
+timed sample, because each sample opens the source afresh. `decode_into` sizes its
+target with `decode_shape` once outside timing and receives freshly zeroed
+caller storage before each sample, also outside timing; the decode call alone is
+timed. `decode_into` is whole-image only, and every access other than `decode`
+rejects reductions. A missing, misplaced or unaligned access setting is
+`unsupported`; a malformed `window` value fails the batch.
+
+Every successful Emuella decode response records
+`diagnostics.decode_output`: the access, the SHA-256 of the decoded output, the
+number of outputs it covers and `headline_verified`. All warm-up and measured
+outputs of a batch must have the same digest. For any access other than `decode`
+the worker then runs the headline `decode` of the same case once, after the
+samples and outside timing, and fails the batch unless its digest matches. The
+digest is a bit-identity receipt across batches and builds: the
+[fixed-pair runner](comparisons.md#fixed-pair-protocols) compares it across both
+sides of a pair. It identifies decoded samples that the response never carries.
 
 OpenJPH supports exactly one requested thread because this CLI exposes no thread
 budget control. Its worker requires an existing explicitly authorised derivative
@@ -180,15 +220,20 @@ not comparable with native codec-operation samples.
 
 Native workers report observed Linux `/proc/self/status` `VmHWM` in bytes. This
 is the peak RSS of the entire batch process, including setup and verification;
-it is not a codec-only peak allocation measurement. OpenJPH leaves RSS absent
+it is not a codec-only peak allocation measurement. The headline cross-check
+of a non-default decode access runs after RSS is read, so it never raises the
+reported peak. OpenJPH leaves RSS absent
 because the wrapper's peak would not measure its codec child.
 
 Diagnostic Emuella requests perform a separate prepared Part 1 decode after the
-headline samples, using detailed profiling with actual Tier-1 work counters and
-the same thread budget. `diagnostics.observations` contains plan memory, planned
-parallelism, preparation measurements, executed code blocks, coefficients/codeword bytes,
-Tier-1 work counters and executed phase workers. Diagnostic output is verified
-against the headline native decode. Unsupported diagnostic routes include
+headline samples through the public facade (`prepare_part1_decode`, then
+`execute_prepared_part1_decode` with work counters) and the same thread budget.
+The diagnostics record `preparation_ns`, `execution_output_verified` and
+`execution_work`: executed code blocks, Tier-1 coefficients, DWT and synthesis
+work counters, windowed and full synthesis component tiles, the workspace's
+retained heap bytes and `execution_ns`. Diagnostic output is verified against the
+headline native decode. The facade exposes no plan memory, planned parallelism or
+preparation phase timings, so these are no longer recorded. Unsupported diagnostic routes include
 `diagnostics.unsupported_reason` while retaining the independently valid headline
 measurements. If preparation succeeds but diagnostic execution is unsupported,
 that reason remains alongside the preparation observations. OpenJPEG and OpenJPH

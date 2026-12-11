@@ -122,7 +122,7 @@ dependencies = [
 [[package]]
 name = "emuella-j2k"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 dependencies = [
  "emuella-j2k-core",
 ]
@@ -130,12 +130,12 @@ dependencies = [
 [[package]]
 name = "emuella-j2k-accel"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 
 [[package]]
 name = "emuella-j2k-codestream"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 dependencies = [
  "emuella-j2k-accel",
  "emuella-j2k-ht",
@@ -147,12 +147,12 @@ dependencies = [
 [[package]]
 name = "emuella-j2k-container"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 
 [[package]]
 name = "emuella-j2k-core"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 dependencies = [
  "emuella-j2k-codestream",
  "emuella-j2k-container",
@@ -161,7 +161,7 @@ dependencies = [
 [[package]]
 name = "emuella-j2k-ht"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 dependencies = [
  "emuella-j2k-accel",
 ]
@@ -169,12 +169,12 @@ dependencies = [
 [[package]]
 name = "emuella-j2k-tier1"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 
 [[package]]
 name = "emuella-j2k-transform"
 version = "0.1.0"
-source = "git+https://github.com/emuella/emuella-j2k?rev=1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc#1c1a7fbc583d69c6d57bfd1da4248aa6fae071cc"
+source = "git+https://github.com/emuella/emuella-j2k?rev=818fd2972e65bb21e34a5153a8ebd8f01b30cf9f#818fd2972e65bb21e34a5153a8ebd8f01b30cf9f"
 dependencies = [
  "emuella-j2k-accel",
  "rayon",
