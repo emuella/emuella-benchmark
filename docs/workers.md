@@ -51,7 +51,8 @@ Select the worker-owned tuned profile with `--profile perf`, and optionally add
 Omitting both options preserves release compilation without optional SIMD.
 The `perf` profile inherits release and requests optimisation level 3, ThinLTO,
 one codegen unit and line-table debug information. SIMD forwards to both the
-public codec facade and the diagnostic codestream dependency. Parallel support
+public codec facade and the diagnostic codestream dependency; the core crate,
+at the same revision, supplies only the route diagnostics. Parallel support
 remains enabled in all four variants; runtime thread budgets remain independent.
 Neither option changes codec source or coding settings.
 
@@ -232,7 +233,14 @@ The diagnostics record `preparation_ns`, `execution_output_verified` and
 `execution_work`: executed code blocks, Tier-1 coefficients, DWT and synthesis
 work counters, windowed and full synthesis component tiles, the workspace's
 retained heap bytes and `execution_ns`. Diagnostic output is verified against the
-headline native decode. The facade exposes no plan memory, planned parallelism or
+headline native decode. Diagnostic decode requests also name the codec's
+dispatch route, through the core diagnostic entry points `decode_with_route` and
+`decode_partial_with_route` outside timing, among the other diagnostic observations: `headline_route` for
+the headline request, whose routed output must match the recorded
+`decode_output` digest, and, for a windowed access, `first_window_route` for the
+first window of its sequence as an interleaved partial decode. A non-default
+access has no route entry point of its own, so these name the route of the
+equivalent `decode` or window `decode_partial`, not of the access itself. The facade exposes no plan memory, planned parallelism or
 preparation phase timings, so these are no longer recorded. Unsupported diagnostic routes include
 `diagnostics.unsupported_reason` while retaining the independently valid headline
 measurements. If preparation succeeds but diagnostic execution is unsupported,

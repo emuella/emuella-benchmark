@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["emuella", "openjpeg"]
-emuella = ["dep:emuella-j2k", "dep:emuella-j2k-codestream", "dep:rayon"]
+emuella = ["dep:emuella-j2k", "dep:emuella-j2k-codestream", "dep:emuella-j2k-core", "dep:rayon"]
 openjpeg = []
 classic-compare = []
 classic-encode-sampling = ["classic-compare"]
@@ -29,6 +29,7 @@ debug = "line-tables-only"
 emuella-benchmark = { path = ".." }
 emuella-j2k = { git = "https://github.com/emuella/emuella-j2k", rev = "818fd2972e65bb21e34a5153a8ebd8f01b30cf9f", features = ["parallel"], optional = true }
 emuella-j2k-codestream = { git = "https://github.com/emuella/emuella-j2k", rev = "818fd2972e65bb21e34a5153a8ebd8f01b30cf9f", features = ["parallel"], optional = true }
+emuella-j2k-core = { git = "https://github.com/emuella/emuella-j2k", rev = "818fd2972e65bb21e34a5153a8ebd8f01b30cf9f", optional = true }
 rayon = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 serde_json = "1"

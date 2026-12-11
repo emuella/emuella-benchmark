@@ -149,22 +149,29 @@ def stop_tree(process):
     The harness starts each worker in its own process group, so killing the
     harness group alone would leave an in-flight worker running. The harness
     group is stopped first so it cannot start another worker meanwhile.
+    SIGTERM is held until every group is killed and the harness reaped, so a
+    second SIGTERM cannot leave the harness stopped with its groups alive; a
+    held SIGTERM is delivered once the stop completes.
     """
-    os.killpg(process.pid, signal.SIGSTOP)
-    table = process_table()
-    groups, frontier = {process.pid}, [process.pid]
-    while frontier:
-        parent = frontier.pop()
-        for pid, (ppid, group) in table.items():
-            if ppid == parent:
-                groups.add(group)
-                frontier.append(pid)
-    for group in groups:
-        try:
-            os.killpg(group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    process.wait()
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        os.killpg(process.pid, signal.SIGSTOP)
+        table = process_table()
+        groups, frontier = {process.pid}, [process.pid]
+        while frontier:
+            parent = frontier.pop()
+            for pid, (ppid, group) in table.items():
+                if ppid == parent:
+                    groups.add(group)
+                    frontier.append(pid)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def invoke(command, log, seconds):
@@ -182,6 +189,9 @@ def invoke(command, log, seconds):
             except Terminated:
                 stop_tree(process)
                 raise SystemExit(128 + signal.SIGTERM)
+    except Terminated:
+        # A SIGTERM held while the deadline stopped the harness.
+        raise SystemExit(128 + signal.SIGTERM)
     finally:
         signal.signal(signal.SIGTERM, previous)
 

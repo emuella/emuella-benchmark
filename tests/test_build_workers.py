@@ -31,7 +31,7 @@ class WorkerBuildTests(unittest.TestCase):
         configuration = manifest[manifest.index("[features]"):manifest.index("[dependencies]")]
         worker_manifest = '[package]\nname="emuella-benchmark-workers"\nversion="0.1.0"\nedition="2024"\n[workspace]\n'
         worker_manifest += configuration + '[dependencies]\n'
-        for name in ("emuella-j2k", "emuella-j2k-codestream", "rayon", "libc"):
+        for name in ("emuella-j2k", "emuella-j2k-codestream", "emuella-j2k-core", "rayon", "libc"):
             dependency = source / "src" / name
             dependency.mkdir(parents=True)
             (dependency / "Cargo.toml").write_text(

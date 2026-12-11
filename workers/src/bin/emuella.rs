@@ -415,6 +415,43 @@ fn workspace_window_sequence(
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+/// The routes the codec reports, through its core diagnostic entry points, for
+/// the case's headline call and, for a windowed access, for the first window
+/// of its sequence. Outside timing; the routed headline output must match the
+/// recorded digest. A non-default access reports no route of its own: these
+/// name the route of the equivalent headline or window `decode_partial`.
+fn routes(
+    stream: &[u8],
+    c: &Case,
+    window: Option<u32>,
+    digest: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let (image, route) = if c.output.region.is_some() || c.output.reduction != 0 {
+        emuella_j2k_core::decode_partial_with_route(stream, &partial(c))
+    } else {
+        emuella_j2k_core::decode_with_route(stream, &full_options())
+    }
+    .map_err(error)?;
+    if sha256(&pixels(image, &c.output.image)?) != digest {
+        return Err("routed headline output differs from the recorded digest".into());
+    }
+    let mut observed = serde_json::Map::new();
+    observed.insert("headline_route".into(), serde_json::json!(route.name()));
+    if let Some(window) = window {
+        let first = *windows(c, window)?
+            .first()
+            .ok_or("window sequence is empty")?;
+        let (_, route) = emuella_j2k_core::decode_partial_with_route(
+            stream,
+            &codec::PartialDecodeOptions::default()
+                .with_region(Some(first))
+                .with_target_layout(codec::ComponentLayout::Interleaved),
+        )
+        .map_err(error)?;
+        observed.insert("first_window_route".into(), serde_json::json!(route.name()));
+    }
+    Ok(observed)
+}
 fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
     if export.is_some()
         && (r.case.operation != Operation::Encode
@@ -638,6 +675,11 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         } else {
             input
         };
+        if let Some(record) = &decode_output {
+            let digest = record["sha256"].as_str().ok_or("missing decode digest")?;
+            let observed = pool.install(|| routes(&stream, c, window, digest))?;
+            result.diagnostics.extend(observed);
+        }
         let started = Instant::now();
         match pool.install(|| codec::prepare_part1_decode(&stream, &partial(c))) {
             Ok(plan) => {
