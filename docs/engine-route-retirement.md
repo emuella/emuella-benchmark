@@ -56,15 +56,29 @@ candidate's peak RSS at most 110% of the baseline's with RSS observed in all 20
 processes per side, and bit-identical outputs. A failed confirmation allows one
 further attempt.
 
+The runner's dispositions follow decision 0007's interpretations of incomplete
+evidence and the workspace helper's `retirement` route. `ineligible` is always
+a failed attempt; `blocked` is never an attempt.
+
 - **Undefined interval.** When an endpoint's comparison is `inconclusive`
   because its noise interval reaches zero, the comparator leaves its relative
-  interval undefined. An undefined interval does not meet the time rule, so the
+  interval undefined. An undefined interval cannot show the +5% bound, so the
   runner reports the attempt `ineligible` with that endpoint named, and it
   counts as a failed attempt. The thresholds do not change.
-- **Incomplete batches.** A batch that times out, fails, crashes or is
-  otherwise not `ok` leaves its endpoint without a bit-identity receipt and
-  blocks the attempt. The result counts each status per side and endpoint and
-  names a timed-out side apart from a failed one.
+- **Incomplete batches.** A batch that times out, fails, crashes, is
+  unsupported or is otherwise not `ok` leaves its endpoint without a
+  bit-identity receipt. On the candidate side it makes the attempt
+  `ineligible`, a failed attempt, whatever the other endpoints show; no
+  observation is replaced. On the baseline side it makes the session
+  `blocked`: a control that did not complete cannot show the candidate
+  failing or passing, so the session is invalid. It counts against the
+  engine-route consolidation plan's session cap of two confirmation sessions
+  per retirement phase, but not as an attempt, whatever the candidate side
+  shows. The reasons name a timed-out
+  side apart from a side whose batches failed otherwise. `result.json` keeps
+  the top-level `incomplete_batches` record, side to endpoint to harness
+  status to count, with both sides always present; the caller passes it to
+  the workspace helper as `evidence["incomplete_batches"]`.
 - **Memory.** Peak RSS is the batch process's `VmHWM`, which includes the
   loaded reference and every verification buffer. The worker holds the
   reference as 32-bit samples, about 160 MB for RGB8 and 10 MB for RGB16.

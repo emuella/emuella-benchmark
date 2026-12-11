@@ -41,6 +41,8 @@ HARNESS_MS_PER_PROCESS = 100
 HARNESS_SECONDS_PER_SESSION = 60
 TIMING_VERDICTS = ("improved", "equivalent", "inconclusive", "regressed")
 SIDES = ("baseline", "candidate")
+# Every `ineligible` result ends with this; the caller knows the attempt number.
+FAILED_ATTEMPT = "a failed attempt: the route stays with its gap recorded"
 PROTOCOL_KEYS = {"schema", "name", "acceptance", "timeout_ms", "max_observation_seconds",
                  "environment_tags", "endpoints"}
 # Fields the harness serialises with a default when a declaration omits them.
@@ -281,20 +283,25 @@ def evidence_bytes(root):
 
 
 def incomplete_batches(runs):
-    """Each side's batches that did not complete, by endpoint and harness status."""
-    found = {}
+    """Each side's batches that did not complete, by endpoint and harness status.
+
+    The record is the workspace helper's `evidence["incomplete_batches"]`:
+    side -> endpoint -> status other than `ok` -> positive count, with both
+    sides always present and an endpoint listed only when it has such a batch.
+    """
+    found = {side: {} for side in SIDES}
     for side, run in zip(SIDES, runs):
         for batch in run["batches"]:
             if batch["status"] != "ok":
-                statuses = found.setdefault(side, {}).setdefault(batch["case_id"], {})
+                statuses = found[side].setdefault(batch["case_id"], {})
                 statuses[batch["status"]] = statuses.get(batch["status"], 0) + 1
     return found
 
 
-def incomplete_reasons(found):
+def incomplete_reasons(found, sides=SIDES):
     """A timed-out side is reported apart from a side whose batches failed otherwise."""
     reasons = []
-    for side in SIDES:
+    for side in sides:
         timed_out, failed = [], []
         for endpoint, statuses in sorted(found.get(side, {}).items()):
             if statuses.get("timeout"):
@@ -406,9 +413,14 @@ def assess(output, execution=None):
 def retirement(result, comparison):
     """Decision 0007 on every endpoint, with the workspace helper's dispositions.
 
-    One difference is deliberate: an endpoint whose relative interval is
-    undefined (`inconclusive`) is `ineligible`, a failed attempt under this
-    protocol, where the helper reports invalid evidence.
+    The dispositions follow decision 0007's interpretations of incomplete
+    evidence and the workspace helper's `retirement` route: `ineligible` is
+    always a failed attempt and `blocked` never is. A baseline-side incomplete
+    batch invalidates the session (`blocked`; it counts against the session cap
+    but not as an attempt), whatever the candidate shows. A candidate-side
+    incomplete batch, a differing output or an undefined relative interval
+    (`inconclusive`) is `ineligible`. Only the caller knows the attempt number
+    and that the baseline is codec `main` just before the retirement.
     """
     def finish(disposition, *reasons):
         result["disposition"] = disposition
@@ -422,13 +434,22 @@ def retirement(result, comparison):
     unsound = [k for k in ("frozen_register", "fixed_pair_design") if evidence[k] != "pass"]
     if unsound:
         return finish("blocked", "missing or invalid confirmation design: " + ", ".join(unsound))
-    missing = [e for e in endpoints if e not in evidence["bit_identity"]]
+    incomplete = result["incomplete_batches"]
+    if incomplete["baseline"]:
+        # A control that did not complete cannot show the candidate failing.
+        return finish("blocked", *incomplete_reasons(incomplete, ("baseline",)),
+                      "session invalid: it counts against the session cap but not as an attempt")
+    # An endpoint with an incomplete batch has no receipt; that batch decides it.
+    missing = [e for e in endpoints
+               if e not in incomplete["candidate"] and e not in evidence["bit_identity"]]
     if missing:
-        return finish("blocked", *incomplete_reasons(result["incomplete_batches"]),
-                      "missing bit-identity receipt: " + ", ".join(missing))
-    differs = [e for e in endpoints if evidence["bit_identity"][e] == "fail"]
-    if differs:
-        return finish("ineligible", "output differs from the baseline: " + ", ".join(differs))
+        return finish("blocked", "missing bit-identity receipt: " + ", ".join(missing))
+    differs = [e for e in endpoints if evidence["bit_identity"].get(e) == "fail"]
+    if differs or incomplete["candidate"]:
+        reasons = incomplete_reasons(incomplete, ("candidate",))
+        if differs:
+            reasons.append("output differs from the baseline: " + ", ".join(differs))
+        return finish("ineligible", *reasons, FAILED_ATTEMPT)
     cases = comparison.get("cases", [])
     if sorted(c.get("case_id") for c in cases) != sorted(endpoints):
         return finish("blocked", "comparison coverage differs from the frozen endpoint register")
@@ -438,8 +459,8 @@ def retirement(result, comparison):
     for case in cases:
         interval = case.get("relative_interval_99")
         # The comparator leaves an inconclusive endpoint's interval undefined
-        # when its noise interval reaches zero. That does not meet the time
-        # rule, so the protocol counts it as a failed attempt.
+        # when its noise interval reaches zero. That cannot show the +5% bound,
+        # so it does not meet the time rule.
         if case.get("verdict") == "inconclusive" and interval is None:
             undefined.append(case["case_id"])
         elif case.get("verdict") not in TIMING_VERDICTS or interval is None \
@@ -464,12 +485,12 @@ def retirement(result, comparison):
     if slower:
         reasons.append("time upper bound above +5%: " + ", ".join(slower))
     if undefined:
-        reasons.append("time rule not met, relative interval undefined (inconclusive), "
-                       "counted as a failed attempt: " + ", ".join(undefined))
+        reasons.append("time rule not met, relative interval undefined (inconclusive): "
+                       + ", ".join(undefined))
     if larger:
         reasons.append("peak RSS above 110% of the baseline: " + ", ".join(larger))
     if reasons:
-        return finish("ineligible", *reasons)
+        return finish("ineligible", *reasons, FAILED_ATTEMPT)
     return finish("eligible_for_review",
                   "retirement performance accepted; baseline_main_before_retirement, "
                   "the retirement test and review remain the caller's")
