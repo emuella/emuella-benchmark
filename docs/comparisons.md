@@ -85,8 +85,10 @@ no extra rounds, replacement or outlier removal. The runner refuses a declaratio
 whose worst case, `timeout_ms` for both sides of every pair and endpoint, exceeds
 its window, before anything starts. It writes `register.json`, with the
 declaration and its digests, and `experiment.json` before the first worker
-process, then runs the harness in its own process group and kills that whole
-group at the window's end. `result.json` carries the comparison and the receipts
+process, with each endpoint in the shape the harness records (omitted optional
+fields filled with their defaults). It then runs the harness and, at the
+window's end or on SIGTERM, stops the harness and kills every worker process
+group it started. `result.json` carries the comparison and the receipts
 in the workspace helper's evidence shape: `frozen_register`,
 `fixed_pair_design` (the retained runs are exactly the frozen AB/BA sequence)
 and `bit_identity` per endpoint, from the `diagnostics.decode_output` digest of

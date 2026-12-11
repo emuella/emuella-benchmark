@@ -3,6 +3,8 @@ import copy
 import importlib.util
 import json
 import os
+import signal
+import subprocess
 from pathlib import Path
 import stat
 import sys
@@ -141,6 +143,25 @@ class Assessment(unittest.TestCase):
             frozen_register='pass', fixed_pair_design='pass',
             bit_identity={'one': 'pass', 'eight': 'pass'}))
 
+    def test_minimal_declarations_match_the_harness_record(self):
+        protocol = declaration()
+        for endpoint in protocol['endpoints']:
+            del endpoint['settings']
+        protocol['endpoints'][0]['output'] = dict(
+            colour='native', layout='interleaved', container='j2k', lossless=True, reduction=0,
+            image=dict(width=8, height=8, components=1, precision=8, signed=False))
+        # The harness's serde record of the same experiment, written out independently.
+        recorded = copy.deepcopy(fp.experiment(declaration()))
+        recorded['cases'] = copy.deepcopy(protocol['endpoints'])
+        for case in recorded['cases']:
+            case.update(settings={}, reference=None)
+            case['input']['provenance'] = {}
+            case['output'].update(region=None, minimum_psnr_db=None)
+        self.assertEqual(fp.experiment(protocol), recorded)
+        result = self.retain(protocol, runs(json.loads(json.dumps(recorded))))
+        self.assertEqual(result['evidence']['fixed_pair_design'], 'pass')
+        self.assertEqual(result['disposition'], 'eligible_for_review', result['reasons'])
+
     def test_rss_boundary_is_exact_and_time_bound_is_inclusive(self):
         protocol = declaration()
         at = self.retain(protocol, compared=comparison(['one', 'eight'], 0.05, (1000, 1100)))
@@ -256,14 +277,18 @@ class Execution(unittest.TestCase):
         marker = self.root / 'child.pid'
         harness = self.harness(
             'import subprocess, sys, time\n'
-            f'child = subprocess.Popen(["sleep", "30"]); open({str(marker)!r}, "w").write(str(child.pid))\n'
+            # Like the harness, start the worker in its own process group.
+            'child = subprocess.Popen(["sleep", "30"], process_group=0)\n'
+            f'open({str(marker)!r}, "w").write(str(child.pid))\n'
             'time.sleep(30)')
         started = time.monotonic()
         result = fp.run(harness, self.root / 'protocol.json', 'b', 'c', self.root / 'out')
         self.assertLess(time.monotonic() - started, 10)
         self.assertTrue(result['execution']['deadline_expired'])
         self.assertEqual(result['disposition'], 'blocked')
-        child = int(marker.read_text())
+        self.assertGone(int(marker.read_text()))
+
+    def assertGone(self, child):
         for _ in range(50):
             try:
                 os.kill(child, 0)
@@ -271,7 +296,27 @@ class Execution(unittest.TestCase):
                 break
             time.sleep(0.1)
         else:
-            self.fail('worker process outlived the deadline')
+            self.fail('worker process outlived the harness')
+
+    def test_sigterm_stops_the_harness_and_its_workers(self):
+        marker = self.root / 'child.pid'
+        harness = self.harness(
+            'import subprocess, sys, time\n'
+            'child = subprocess.Popen(["sleep", "30"], process_group=0)\n'
+            f'open({str(marker)!r}, "w").write(str(child.pid))\n'
+            'time.sleep(30)')
+        runner = subprocess.Popen([sys.executable, '-c', (
+            'import importlib.util, sys\n'
+            f'spec = importlib.util.spec_from_file_location("fp", {str(SPEC.origin)!r})\n'
+            'fp = importlib.util.module_from_spec(spec); spec.loader.exec_module(fp)\n'
+            f'fp.invoke([{str(harness)!r}], {str(self.root / "log")!r}, 60)')])
+        for _ in range(100):
+            if marker.exists() and marker.read_text():
+                break
+            time.sleep(0.05)
+        runner.send_signal(signal.SIGTERM)
+        self.assertEqual(runner.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertGone(int(marker.read_text()))
 
     def test_admission_refusal_starts_nothing(self):
         protocol = declaration()

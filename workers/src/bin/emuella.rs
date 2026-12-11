@@ -240,6 +240,20 @@ fn output_buffer(c: &Case) -> Result<Vec<u8>> {
             .ok_or("output byte count overflows")?
     ])
 }
+/// Caller storage for `decode_into`, written before timing so that first-touch
+/// page faults fall outside the timed call.
+fn touched_output_buffer(c: &Case) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    output.resize(
+        c.output
+            .image
+            .byte_count()
+            .ok_or("output byte count overflows")?,
+        0_u8,
+    );
+    std::hint::black_box(&mut output);
+    Ok(output)
+}
 fn expected_format(spec: &ImageSpec) -> codec::SampleFormat {
     if spec.precision == 8 {
         codec::SampleFormat::U8
@@ -578,7 +592,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
                     let info = decode_into_info(&input, c)?;
                     run_prepared_samples(
                         r,
-                        || output_buffer(c),
+                        || touched_output_buffer(c),
                         |output| decode_into(&input, &info, output),
                         record,
                     )

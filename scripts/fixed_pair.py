@@ -34,6 +34,9 @@ EVIDENCE_BYTES = 2 * 1024**3
 TIMING_VERDICTS = ("improved", "equivalent", "inconclusive", "regressed")
 PROTOCOL_KEYS = {"schema", "name", "acceptance", "timeout_ms", "max_observation_seconds",
                  "environment_tags", "endpoints"}
+# Fields the harness serialises with a default when a declaration omits them.
+CASE_DEFAULTS = dict(reference=None, settings={})
+OUTPUT_DEFAULTS = dict(region=None, minimum_psnr_db=None)
 
 
 def sha256(data):
@@ -91,6 +94,17 @@ def validate(protocol):
     return pairs
 
 
+def normalise(endpoint):
+    """The endpoint as the harness records it in run.json, defaults included."""
+    case = dict(CASE_DEFAULTS, **endpoint)
+    for key in ("input", "reference"):
+        if isinstance(case[key], dict):
+            case[key] = dict(dict(provenance={}), **case[key])
+    if isinstance(case.get("output"), dict):
+        case["output"] = dict(OUTPUT_DEFAULTS, **case["output"])
+    return case
+
+
 def experiment(protocol):
     pairs = validate(protocol)
     return dict(schema_version=1, name=protocol["name"],
@@ -99,7 +113,7 @@ def experiment(protocol):
                               context_policy="fresh_process_per_batch",
                               cache_policy="warm_input", practical_relative_threshold=0.05),
                 environment_tags=protocol.get("environment_tags", {}),
-                cases=protocol["endpoints"])
+                cases=[normalise(e) for e in protocol["endpoints"]])
 
 
 def write_new(path, value):
@@ -108,17 +122,68 @@ def write_new(path, value):
         handle.write("\n")
 
 
-def invoke(command, log, seconds):
-    """Run the harness in its own process group; kill the whole group at the deadline."""
-    with open(log, "x") as output:
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+class Terminated(Exception):
+    pass
+
+
+def terminate(signum, frame):
+    raise Terminated
+
+
+def process_table():
+    """Map each live process to its parent and process group, from /proc."""
+    table = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            table[int(entry.name)] = (int(fields[1]), int(fields[2]))
+    return table
+
+
+def stop_tree(process):
+    """Stop the harness and every descendant's process group.
+
+    The harness starts each worker in its own process group, so killing the
+    harness group alone would leave an in-flight worker running. The harness
+    group is stopped first so it cannot start another worker meanwhile.
+    """
+    os.killpg(process.pid, signal.SIGSTOP)
+    table = process_table()
+    groups, frontier = {process.pid}, [process.pid]
+    while frontier:
+        parent = frontier.pop()
+        for pid, (ppid, group) in table.items():
+            if ppid == parent:
+                groups.add(group)
+                frontier.append(pid)
+    for group in groups:
         try:
-            return process.wait(timeout=seconds)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            return None
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
+def invoke(command, log, seconds):
+    """Run the harness under a deadline; stop its whole tree at the deadline or on SIGTERM."""
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with open(log, "x") as output:
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            try:
+                return process.wait(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                stop_tree(process)
+                return None
+            except Terminated:
+                stop_tree(process)
+                raise SystemExit(128 + signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def run(benchmark, declaration, baseline, candidate, output):
