@@ -466,3 +466,134 @@ fn a_malformed_window_fails_the_batch() {
         );
     }
 }
+
+/// Run `--export-reference` on `case`, writing `path`; the parsed summary on
+/// success, or the error text on refusal.
+fn export(dir: &Path, case: &Case, path: &Path) -> std::result::Result<serde_json::Value, String> {
+    let request = dir.join("export-case.json");
+    fs::write(&request, serde_json::to_vec(case).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_emuella-worker"))
+        .arg("--export-reference")
+        .arg(&request)
+        .arg(path)
+        .output()
+        .unwrap();
+    fs::remove_file(&request).unwrap();
+    if result.status.success() {
+        Ok(serde_json::from_slice(&result.stdout).unwrap())
+    } else {
+        Err(String::from_utf8(result.stderr).unwrap())
+    }
+}
+
+#[test]
+fn exported_partial_references_are_the_general_path_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let full = classic(temp.path(), 3, 8);
+    let mut region = full.clone();
+    region.reference = None;
+    region.settings.insert("access".into(), json!("decode"));
+    region.output.region = Some(Region {
+        x: 13,
+        y: 7,
+        width: 41,
+        height: 29,
+    });
+    region.output.image.width = 41;
+    region.output.image.height = 29;
+    let mut reduced = full.clone();
+    reduced.reference = None;
+    reduced.output.reduction = 1;
+    reduced.output.image.width = WIDTH.div_ceil(2);
+    reduced.output.image.height = HEIGHT.div_ceil(2);
+    // The authored stream is lossless, so the region is a crop of its samples.
+    let raw = samples(3, 8);
+    let crop: Vec<u8> = (7..36)
+        .flat_map(|y| raw[(y * WIDTH as usize + 13) * 3..(y * WIDTH as usize + 54) * 3].to_vec())
+        .collect();
+    let stream = fs::read(&full.input.path).unwrap();
+    let codec::ImageData::Interleaved(reduction) = codec::decode_partial(
+        &stream,
+        &codec::PartialDecodeOptions::default()
+            .with_resolution(codec::ResolutionLevel::Reduced { discard_levels: 1 })
+            .with_target_layout(codec::ComponentLayout::Interleaved),
+    )
+    .unwrap()
+    .data
+    else {
+        panic!("interleaved partial decode expected");
+    };
+    for (name, mut c, expected) in [("region", region, crop), ("reduced", reduced, reduction)] {
+        let path = temp.path().join(format!("{name}.raw"));
+        let summary = export(temp.path(), &c, &path).unwrap();
+        let written = fs::read(&path).unwrap();
+        assert_eq!(written, expected, "{name}");
+        assert_eq!(summary["sha256"], json!(sha256(&written)), "{name}");
+        assert_eq!(summary["bytes"], json!(written.len()), "{name}");
+        assert_eq!(summary["general_path"], json!("SourceDecoder"), "{name}");
+        assert_eq!(summary["routed_identical"], json!(true), "{name}");
+        assert!(
+            summary["routed_route"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+        );
+        // The written reference serves the ordinary decode batch exactly.
+        c.reference = Some(Asset {
+            path: path.clone(),
+            sha256: sha256(&written),
+            provenance: BTreeMap::new(),
+        });
+        let response = invoke(temp.path(), c);
+        assert!(response.correctness.as_ref().unwrap().exact, "{name}");
+        assert_eq!(output(&response, "decode"), sha256(&written), "{name}");
+    }
+}
+
+#[test]
+fn reference_export_refuses_other_cases_and_existing_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut region = classic(temp.path(), 1, 8);
+    region.reference = None;
+    region.output.region = Some(Region {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 16,
+    });
+    region.output.image.width = 16;
+    region.output.image.height = 16;
+    let existing = temp.path().join("existing.raw");
+    fs::write(&existing, b"kept").unwrap();
+    assert!(export(temp.path(), &region, &existing).is_err());
+    assert_eq!(fs::read(&existing).unwrap(), b"kept");
+    let mut whole = classic(temp.path(), 1, 8);
+    whole.reference = None;
+    let mut declared = region.clone();
+    declared.reference = Some(classic(temp.path(), 1, 8).reference.unwrap());
+    let windowed = with_access(region.clone(), "workspace_window_sequence", Some(16));
+    let mut lossy = region.clone();
+    lossy.output.lossless = false;
+    lossy.output.minimum_psnr_db = Some(1.0);
+    let mut ht = region.clone();
+    ht.settings.insert("coding".into(), json!("ht"));
+    let mut threads = region.clone();
+    threads.threads = 0;
+    let mut changed = region.clone();
+    changed.input.sha256 = sha256(b"another stream");
+    for (name, c) in [
+        ("whole image", whole),
+        ("declared reference", declared),
+        ("windowed access", windowed),
+        ("lossy", lossy),
+        ("ht", ht),
+        ("invalid case", threads),
+        ("changed input", changed),
+    ] {
+        let path = temp.path().join("refused.raw");
+        assert!(export(temp.path(), &c, &path).is_err(), "{name}");
+        assert!(!path.exists(), "{name}");
+    }
+}
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}

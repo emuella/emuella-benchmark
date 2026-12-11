@@ -9,12 +9,23 @@ SHA-256 differs from the frozen identity, and writes the runnable declaration
 for `fixed_pair.py run`. `verify` checks that a retained fixed-pair output ran
 exactly the frozen register. Neither command changes, copies or publishes a
 store file.
+
+`references` generates the register's derivative references, the region and
+reduced outputs that no approved product holds, as new files in one new child
+of `rareplanes-expanded-v1` (the programme's settled decision 17: local, under
+the store's existing rights review, never published or redistributed). An
+Emuella worker built from codec `main` writes each from the general Part 1
+path alone; the command records their lineage beside them and changes no
+existing store file.
 """
 import argparse
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 
 SPEC = importlib.util.spec_from_file_location(
     "fixed_pair", Path(__file__).resolve().parent / "fixed_pair.py")
@@ -23,6 +34,14 @@ SPEC.loader.exec_module(fixed_pair)
 
 ROOT = Path(__file__).resolve().parents[1]
 P4 = ROOT / "docs/evidence/engine-route-p4-retirement-register.json"
+# The one new child of the approved store that holds the derivative references.
+DERIVED = "rareplanes-expanded-v1/engine-route-p4-partial-references-v2"
+# The store's retained CC BY-SA 4.0 notice, as its rights review recorded it.
+NOTICE = "rareplanes-expanded-v1/source/LICENSE.txt"
+NOTICE_SHA256 = "f627ad059128fa5246a21e25759c1d33e35c4bb6287d636c4b970f7df57e7eba"
+ATTRIBUTION = ("J. Shermeyer, T. Hossler, A. Van Etten, D. Hogan, R. Lewis and D. Kim; "
+               "In-Q-Tel - CosmiQ Works and AI.Reverie; RarePlanes Dataset, June 2020")
+LINEAGE_SCHEMA = "emuella-derivative-reference-lineage/v1"
 
 
 def sha256_file(path):
@@ -84,6 +103,147 @@ def verify(output, path=P4):
     return register
 
 
+def request(endpoint):
+    """The endpoint's output request: everything but its id and thread budget."""
+    case = fixed_pair.normalise(endpoint)
+    return {key: value for key, value in case.items() if key not in ("id", "threads")}
+
+
+def derived(protocol):
+    """Each derivative reference path with the one request it answers, in order."""
+    requests = {}
+    for endpoint in protocol["endpoints"]:
+        reference = endpoint.get("reference") or {}
+        store_path = reference.get("provenance", {}).get("store_path", "")
+        if not store_path.startswith(DERIVED + "/"):
+            continue
+        output = endpoint["output"]
+        if output.get("region") is None and output["reduction"] == 0:
+            raise ValueError(f"a whole-image endpoint needs no derivative reference: "
+                             f"{endpoint['id']}")
+        if requests.setdefault(store_path, request(endpoint)) != request(endpoint):
+            raise ValueError(f"endpoints sharing {store_path} request different outputs")
+    return requests
+
+
+def whole_image_reference(protocol, case):
+    """The approved whole-image lossless reference of the case's input, if any."""
+    for endpoint in protocol["endpoints"]:
+        output = endpoint["output"]
+        reference = endpoint.get("reference")
+        if reference is not None and endpoint["input"]["sha256"] == case["input"]["sha256"] \
+                and output["lossless"] and output.get("region") is None \
+                and output["reduction"] == 0 \
+                and not reference["provenance"]["store_path"].startswith(DERIVED + "/"):
+            return reference
+    return None
+
+
+def crop(raw, image, region):
+    """The region's rows of a packed interleaved raw image."""
+    pixel = image["components"] * image["precision"] // 8
+    row = image["width"] * pixel
+    if len(raw) != row * image["height"]:
+        raise ValueError("whole-image reference size differs from its declared image")
+    return b"".join(raw[y * row + region["x"] * pixel:
+                        y * row + (region["x"] + region["width"]) * pixel]
+                    for y in range(region["y"], region["y"] + region["height"]))
+
+
+def references(testdata, build, path=P4):
+    """Generate the register's derivative references into their new child.
+
+    `build` is a `build-workers.py` output directory for codec `main`. The
+    child must not exist. Each reference is the worker's general-path export.
+    A region of a lossless input must also equal the same crop of the input's
+    approved whole-image reference. The lineage records the source, build and
+    request identities, the route the routed `decode_partial` takes and
+    whether it reproduces the reference; any mismatch raises after the
+    lineage is written, so the evidence stays beside the references.
+    """
+    protocol = load_frozen(path)
+    testdata, build = Path(testdata), Path(build)
+    requests = derived(protocol)
+    if not requests:
+        raise ValueError("the register declares no derivative reference")
+    notice = testdata / NOTICE
+    if sha256_file(notice) != NOTICE_SHA256:
+        raise ValueError(f"the store's licence notice differs from {NOTICE_SHA256}")
+    provenance = build / "build-provenance.json"
+    worker = build / "emuella-worker"
+    built = json.loads(provenance.read_text())
+    if not worker.is_file() or built.get("emuella_tree") is None:
+        raise ValueError("references need a worker built from a codec checkout "
+                         "(build-workers.py --emuella-source)")
+    child = testdata / DERIVED
+    child.mkdir()
+    records, failures = [], []
+    with tempfile.TemporaryDirectory() as scratch:
+        for store_path, case in requests.items():
+            case = json.loads(json.dumps(case))
+            case.update(id=Path(store_path).stem, threads=1, reference=None)
+            case["input"]["path"] = str(testdata / case["input"]["provenance"]["store_path"])
+            case_path = Path(scratch) / "case.json"
+            case_path.write_text(json.dumps(case))
+            located = testdata / store_path
+            result = subprocess.run([str(worker), "--export-reference", str(case_path),
+                                     str(located)], capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(f"reference export failed for {store_path}: "
+                                   f"{result.stderr.strip()}")
+            summary = json.loads(result.stdout)
+            if sha256_file(located) != summary["sha256"]:
+                raise RuntimeError(f"written reference differs from its export: {store_path}")
+            region = case["output"]["region"]
+            whole = whole_image_reference(protocol, case)
+            source_crop = None
+            if region is not None and case["output"]["reduction"] == 0 and whole is not None:
+                approved = (testdata / whole["provenance"]["store_path"]).read_bytes()
+                if fixed_pair.sha256(approved) != whole["sha256"]:
+                    raise ValueError(f"store file differs from its frozen identity: "
+                                     f"{whole['provenance']['store_path']}")
+                source_crop = dict(
+                    store_path=whole["provenance"]["store_path"], sha256=whole["sha256"],
+                    identical=fixed_pair.sha256(crop(approved, case["image"], region))
+                    == summary["sha256"])
+            records.append(dict(
+                store_path=store_path, sha256=summary["sha256"], bytes=summary["bytes"],
+                input=dict(store_path=case["input"]["provenance"]["store_path"],
+                           sha256=case["input"]["sha256"]),
+                region=region, reduction=case["output"]["reduction"],
+                image=case["output"]["image"], general_path=summary["general_path"],
+                routed_route=summary["routed_route"],
+                routed_identical=summary["routed_identical"], source_crop=source_crop))
+            if not summary["routed_identical"]:
+                failures.append(f"routed decode_partial differs from {store_path}")
+            if source_crop is not None and not source_crop["identical"]:
+                failures.append(f"approved whole-image crop differs from {store_path}")
+    shutil.copyfile(notice, child / "LICENSE.txt")
+    if sha256_file(child / "LICENSE.txt") != NOTICE_SHA256:
+        raise RuntimeError("copied licence notice differs from the store's")
+    (child / "ATTRIBUTION.md").write_text(
+        f"RarePlanes Dataset, June 2020: {ATTRIBUTION}.\n"
+        "CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/\n"
+        "Modifications: region and reduced-resolution decodes of lossless JPEG 2000 "
+        "derivatives of the prepared-final raw products, as raw packed interleaved "
+        "samples. lineage.json retains source, build and request identities. Local "
+        "use only; not for publication or redistribution.\n")
+    fixed_pair.write_new(child / "lineage.json", dict(
+        schema=LINEAGE_SCHEMA, attribution=ATTRIBUTION, licence="CC BY-SA 4.0",
+        notice_sha256=NOTICE_SHA256, authority="engine-route consolidation plan, "
+        "settled decision 17: local derivatives under rareplanes-expanded-v1, never published",
+        register=protocol["name"],
+        generator=dict(emuella_revision=built["emuella_revision"],
+                       emuella_tree=built["emuella_tree"], profile=built["profile"],
+                       features=built["features"], worker_sha256=sha256_file(worker),
+                       build_provenance_sha256=sha256_file(provenance),
+                       worker_source_sha256=built["source_sha256"]),
+        references=records))
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    return records
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--register", type=Path, default=P4,
@@ -95,8 +255,18 @@ def main():
     bind.add_argument("output", type=Path)
     check = commands.add_parser("verify", help="check a retained fixed-pair output")
     check.add_argument("output", type=Path)
+    generate = commands.add_parser("references", help="generate the derivative references")
+    generate.add_argument("--testdata", type=Path, required=True,
+                          help="the testdata artefacts root holding the approved stores")
+    generate.add_argument("--build", type=Path, required=True,
+                          help="a build-workers.py output directory for codec main")
     args = parser.parse_args()
-    if args.command == "declare":
+    if args.command == "references":
+        for record in references(args.testdata, args.build, args.register):
+            print(json.dumps({key: record[key] for key in (
+                "store_path", "sha256", "bytes", "routed_route", "routed_identical")}
+                | dict(source_crop=record["source_crop"] and record["source_crop"]["identical"])))
+    elif args.command == "declare":
         protocol = declare(args.testdata, args.register)
         fixed_pair.write_new(args.output, protocol)
         print(json.dumps(dict(name=protocol["name"], endpoints=len(protocol["endpoints"]))))

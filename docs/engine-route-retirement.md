@@ -10,10 +10,13 @@ carries no measurement and retires no route.
 [`docs/evidence/engine-route-p4-retirement-register.json`](evidence/engine-route-p4-retirement-register.json)
 is the frozen declaration (`emuella-fixed-pair-protocol/v1`). Its SHA-256 as
 committed is
-`5f947dd6a2303152154f74ebbc9c342d8d5b1923fa906242620839876f9c2d2d`. Any change
-to it is a new register and needs a new declaration before observation.
+`dcab88719a36a957b14068603169f49b7e2a4dde08bc9de0168b62c343bf4e42`. Any change
+to it is a new register and needs a new declaration before observation. It
+supersedes the first register,
+`5f947dd6a2303152154f74ebbc9c342d8d5b1923fa906242620839876f9c2d2d`, which had
+eight endpoints and was never observed.
 
-Every endpoint runs at 1 and 8 workers, for eight endpoints:
+Every endpoint runs at 1 and 8 workers, for twelve endpoints:
 
 | Endpoint | Route | Input | Access |
 | --- | --- | --- | --- |
@@ -21,11 +24,14 @@ Every endpoint runs at 1 and 8 workers, for eight endpoints:
 | `mansfield-rgb16-source-walk-256-t{1,8}` | R23, non-indexed | Mansfield RGB16, style 0 | `source_window_walk` 256 |
 | `mansfield-rgb16-window-sequence-256-t{1,8}` | R20 | Mansfield RGB16, style 0 | `workspace_window_sequence` 256 |
 | `mansfield-rgb8-decode-into-planar-t{1,8}` | R12 | Mansfield RGB8, style 0 | `decode_into_planar` |
+| `mansfield-rgb8-region-2048-t{1,8}` | R20, region | Mansfield RGB8, style 0 | `decode` of region (1401, 352), 2048×2048 |
+| `mansfield-pan16-reduced-1-t{1,8}` | R20, reduced | Mansfield PAN16, style 0 | `decode` at reduction 1, 2426×1376 |
 
 The inputs are the `rareplanes-expanded-v1` classic development streams for
-Mansfield `94_104001000B823500` (RGB16 1213×688, RGB8 4851×2752, three
-unsigned components), with lossless references from its `prepared-final`
-products. Each is named by its store path relative to the testdata artefacts
+Mansfield `94_104001000B823500` (RGB16 1213×688 and RGB8 4851×2752, three
+unsigned components; PAN16 4851×2752, one unsigned 16-bit component), with
+lossless references from its `prepared-final` products or, for a partial
+request, from the derivative child below. Each is named by its store path relative to the testdata artefacts
 root and by SHA-256:
 
 | Store path | SHA-256 |
@@ -34,11 +40,45 @@ root and by SHA-256:
 | `…/prepared-final/94_104001000B823500/RGB16.raw` | `11b98f162a80c8d45a50f2ca3f1bc4e8b6d763aa4cc4af6401f340244b074573` |
 | `…/streams/94_104001000B823500-RGB8-style0.j2k` | `7597ea19ecbae88a95afb53941291c3bd601c8340e8e5117cf6943905724fbbc` |
 | `…/prepared-final/94_104001000B823500/RGB8.raw` | `4b3b0f7baf1b13d65fff072ad1f52c7861388463a9b349918b3324d494660fd1` |
+| `…/streams/94_104001000B823500-PAN16-style0.j2k` | `edc93d3ed08b4c3e8ee5a619079d3995f6416dc65874ecf767b14761390ee713` |
 
-Region and reduced partial endpoints are excluded. Their references would be
-derivative data, which the programme has not authorised; they join only
-through a new register if that is answered. The register reads the approved
-stores in place and writes no derivative data.
+The region and reduced endpoints use the headline `decode` access, which calls
+`decode_partial`. Their references are derivative data that no approved
+product holds, generated locally under the programme's settled decision 17 as
+one new child of `rareplanes-expanded-v1`, under the store's existing rights
+review, and never published or redistributed:
+
+| Store path | SHA-256 |
+| --- | --- |
+| `…/engine-route-p4-partial-references-v2/94_104001000B823500-RGB8-style0-region-1401-352-2048x2048.raw` | `11bf4ee7f15f6d9a50628a9116b980c449d0b5b1d39b1bc1c2a4865b14be76bb` |
+| `…/engine-route-p4-partial-references-v2/94_104001000B823500-PAN16-style0-reduced-1.raw` | `7fa80c5f28bb494100f1bf1c5f9c39a18a087d9f5731254c9233dbed853fd92f` |
+
+`retirement_register.py references` wrote them with an Emuella worker built
+from codec `main` at `d489a33c883a7f04f3c77fd884d3d8230522629e`. The worker's
+`--export-reference` mode decodes each through `SourceDecoder`, which serves
+every request on the general Part 1 path alone, so a reference never comes
+from the route a confirmation measures
+([workers](workers.md#derivative-partial-references)). The command creates the
+child exclusively, beside a copy of the store's licence notice, an attribution
+and `lineage.json`, and changes no existing store file. The lineage records
+the source, build and request identities and two checks made at generation:
+the routed `decode_partial` at that revision took `part1-selective` (R20) for
+both requests and reproduced each reference exactly, and the region equals the
+same crop of the approved lossless `RGB8.raw`. The reduced reference has no
+such independent product: it is the general path's synthesis of the retained
+levels, never a resize of the full image. Apart from that child, the register
+reads the approved stores in place.
+
+The reduced endpoint reads PAN16 because codec `main` serves a reduced request
+on the three-component streams, which use the multiple component
+transformation, through `general-part1`, not R20: on RGB8 and RGB16, reduction
+1 or 2, whole image or with the endpoint's region, took `general-part1`, while
+PAN16 and MS16 took `part1-selective`. An endpoint that R20 does not serve at
+the baseline could not show its retirement. The first child generated for this
+register, `…/engine-route-p4-partial-references-v1`, holds that RGB8 reduced
+reference and the same region reference; the register does not read it, and
+it stays in place because removing materialised data needs its own
+authority.
 
 `source_window_walk` matches the GDAL plugin's default mode, which prepares
 each block read with `prepare_part1_decode_from_source`; `indexed_window_walk`
@@ -94,15 +134,16 @@ a failed attempt; `blocked` is never an attempt.
 
 ## Admission and session caps
 
-The declaration sets a 20-second batch timeout and the two-hour observation
-window. With the runner's harness margins, 100 ms for each of the 320
-processes and 60 s for the session, the worst case is 6,492 seconds, so the
-runner admits it. On a local smoke of this register's design with
-project-authored stand-ins at Mansfield geometry (320 processes, 1,095 s), the
-harness spent about 8 s outside worker processes, about 25 ms per process,
-with under one second of session setup and comparison, so each margin is at
-least four times the observed overhead. The slowest stand-in process took 5.5
-s. The runner stops the harness at the window's end, on SIGTERM
+The declaration sets a 14-second batch timeout and the two-hour observation
+window. With the runner's harness margins, 100 ms for each of the 480
+processes and 60 s for the session, the worst case is 6,828 seconds, so the
+runner admits it; the first register's 20-second timeout would not admit
+twelve endpoints. A local smoke ran the register's twelve endpoints on
+project-authored stand-ins at the same geometry, with stand-in derivative
+references from the same command: all 480 processes completed exactly in 936
+seconds, and the slowest timed sample took 3.6 seconds. Real streams may be
+slower, so the 14-second timeout is unconfirmed until a confirmation's first
+session. The runner stops the harness at the window's end, on SIGTERM
 or once the output exceeds the 2 GiB evidence cap, which it measures every
 second during the run.
 

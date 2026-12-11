@@ -584,6 +584,89 @@ fn routes(
     }
     Ok(observed)
 }
+/// Refuse a decode input whose stream, geometry or coding family differs from
+/// the case's declared source image.
+fn check_decode_input(input: &[u8], c: &Case, coding: &str) -> Result<()> {
+    msi::validate_stream(input, &c.image)?;
+    let metadata = codec::inspect(input, &codec::InspectOptions::default()).map_err(error)?;
+    let actual = metadata
+        .image
+        .ok_or("codec did not report input geometry")?;
+    if actual.width != c.image.width
+        || actual.height != c.image.height
+        || actual.components != c.image.components
+        || actual.sample_format.bits_per_sample != c.image.precision
+        || actual.sample_format.signed != c.image.signed
+    {
+        return Err("input metadata differs from declared source image".into());
+    }
+    let expected = if coding == "classic" {
+        codec::EntropyCoder::ClassicTier1
+    } else {
+        codec::EntropyCoder::HtBlockCoding
+    };
+    if metadata.codestream.and_then(|x| x.entropy_coder) != Some(expected) {
+        return Err("input coding family differs from requested coding".into());
+    }
+    Ok(())
+}
+/// Write the general Part 1 path's output for one lossless classic region or
+/// reduced `decode` case as a new raw reference at `path`, and describe it.
+///
+/// The reference comes from `SourceDecoder`, which serves every request
+/// through the general path alone, never from the routed `decode_partial`
+/// that a retirement confirmation measures. The routed output is decoded once
+/// more only to report its route and whether it equals the reference, which
+/// is what a confirmation's baseline must reproduce. The path must not exist.
+fn export_reference(c: &Case, path: &std::path::Path) -> Result<serde_json::Value> {
+    // `Case::validate` requires a decode reference, which is what this
+    // writes, so the input stands in for it during validation only.
+    let mut checked = c.clone();
+    checked.reference = Some(c.input.clone());
+    checked.validate().map_err(|e| e.to_string())?;
+    if c.operation != Operation::Decode
+        || c.reference.is_some()
+        || !c.output.lossless
+        || c.output.colour != "native"
+        || c.output.container != "j2k"
+        || c.settings
+            .keys()
+            .any(|key| key != "coding" && key != "access")
+        || string(c, "coding", "")? != "classic"
+        || string(c, "access", "decode")? != "decode"
+        || (c.output.region.is_none() && c.output.reduction == 0)
+    {
+        return Err(
+            "reference export requires a lossless native classic region or reduced \
+                    decode case with no reference"
+                .into(),
+        );
+    }
+    let input = asset(&c.input)?;
+    check_decode_input(&input, c, "classic")?;
+    let general = codec::SourceDecoder::open(codec::SliceSource::new(&input))
+        .and_then(|decoder| decoder.decode(&partial(c)))
+        .map_err(error)?;
+    let general = pixels(general, &c.output.image)?;
+    let (routed, route) =
+        emuella_j2k_core::decode_partial_with_route(&input, &partial(c)).map_err(error)?;
+    let routed_identical = pixels(routed, &c.output.image)? == general;
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())?
+        .write_all(&general)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "sha256": sha256(&general),
+        "bytes": general.len(),
+        "general_path": "SourceDecoder",
+        "routed_route": route.name(),
+        "routed_identical": routed_identical,
+    }))
+}
 fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
     if export.is_some()
         && (r.case.operation != Operation::Encode
@@ -641,29 +724,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     };
     let input = asset(&c.input)?;
     if c.operation == Operation::Decode {
-        msi::validate_stream(&input, &c.image)?;
-    }
-    if c.operation == Operation::Decode {
-        let metadata = codec::inspect(&input, &codec::InspectOptions::default()).map_err(error)?;
-        let actual = metadata
-            .image
-            .ok_or("codec did not report input geometry")?;
-        if actual.width != c.image.width
-            || actual.height != c.image.height
-            || actual.components != c.image.components
-            || actual.sample_format.bits_per_sample != c.image.precision
-            || actual.sample_format.signed != c.image.signed
-        {
-            return Err("input metadata differs from declared source image".into());
-        }
-        let expected = if coding == "classic" {
-            codec::EntropyCoder::ClassicTier1
-        } else {
-            codec::EntropyCoder::HtBlockCoding
-        };
-        if metadata.codestream.and_then(|x| x.entropy_coder) != Some(expected) {
-            return Err("input coding family differs from requested coding".into());
-        }
+        check_decode_input(&input, c, coding)?;
     }
     // Each batch is a fresh process with one request. The process-global pool
     // carries the thread budget and this ordinary thread issues every codec
@@ -965,6 +1026,21 @@ fn main() {
                 .map_err(|e| e.to_string())?
                 .write_all(&serde_json::to_vec_pretty(&response).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    } else if args.first().is_some_and(|arg| arg == "--export-reference") {
+        let result = (|| -> Result<()> {
+            if args.len() != 3 {
+                return Err("usage: worker --export-reference CASE NEW_REFERENCE".into());
+            }
+            let case = serde_json::from_slice(&std::fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let summary = export_reference(&case, std::path::Path::new(&args[2]))?;
+            println!("{summary}");
             Ok(())
         })();
         if let Err(error) = result {
