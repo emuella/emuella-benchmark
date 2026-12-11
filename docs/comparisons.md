@@ -106,12 +106,16 @@ in the workspace helper's evidence shape: `frozen_register`,
 and `bit_identity` per endpoint, from the `diagnostics.decode_output` digest of
 every batch on both sides. An endpoint without a digest in every batch has no
 receipt. `incomplete_batches` counts, per side and endpoint, each harness status
-other than `ok`, and the reasons name a timed-out side apart from a side whose
-batches failed, crashed or were otherwise invalid. The disposition is
-`eligible_for_review`, `ineligible`, `blocked` (missing or invalid evidence,
-incomplete batches, expired window, evidence over 2 GiB during or after the run)
-or `diagnostic`. `baseline_main_before_retirement`, the retirement test and review
-remain the caller's. `scripts/fixed_pair.py assess OUT` re-derives the result
+other than `ok`, with both sides always present; it is the record the helper
+reads as `evidence["incomplete_batches"]`. The reasons name a timed-out side
+apart from a side whose batches failed, crashed or were otherwise invalid. The
+disposition is `eligible_for_review`, `ineligible` (a failed attempt: differing
+output, a candidate-side incomplete batch, the time or memory rule not met, or
+an undefined interval), `blocked` (not an attempt: missing or invalid evidence,
+a baseline-side incomplete batch, which invalidates the session, expired
+window, evidence over 2 GiB during or after the run) or `diagnostic`. The
+attempt number, `baseline_main_before_retirement`, the retirement test and
+review remain the caller's. `scripts/fixed_pair.py assess OUT` re-derives the result
 from a retained directory. The closed classic forward-5/3 wrappers keep their
 own schemas.
 

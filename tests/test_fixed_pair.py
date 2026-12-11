@@ -179,7 +179,8 @@ class Assessment(unittest.TestCase):
         self.assertEqual(at['disposition'], 'eligible_for_review')
         over = self.retain(protocol, compared=comparison(['one', 'eight'], 0.0501, (1000, 1101)))
         self.assertEqual(over['disposition'], 'ineligible')
-        self.assertEqual(len(over['reasons']), 2)
+        self.assertEqual(len(over['reasons']), 3)
+        self.assertEqual(over['reasons'][-1], fp.FAILED_ATTEMPT)
 
     def test_changed_output_is_ineligible_and_absent_digest_is_blocked(self):
         protocol = declaration()
@@ -196,31 +197,116 @@ class Assessment(unittest.TestCase):
         self.assertEqual(result['disposition'], 'blocked')
         self.assertNotIn('one', result['evidence']['bit_identity'])
 
-    def test_timed_out_side_is_reported_apart_from_a_failed_one(self):
+    def test_candidate_incomplete_batch_is_a_failed_attempt(self):
         protocol = declaration()
         design = fp.experiment(protocol)
         pair_runs = runs(design)
-        baseline, candidate = pair_runs
+        candidate = pair_runs[1]
         incomplete(candidate, 'one', 3, 'timeout')
         incomplete(candidate, 'one', 7, 'timeout')
-        incomplete(baseline, 'eight', 5, 'crashed')
-        incomplete(baseline, 'eight', 6, 'timeout')
+        incomplete(candidate, 'eight', 5, 'crashed')
+        incomplete(candidate, 'eight', 6, 'timeout')
         result = self.retain(protocol, pair_runs)
-        self.assertEqual(result['disposition'], 'blocked')
+        self.assertEqual(result['disposition'], 'ineligible')
         self.assertEqual(result['incomplete_batches'], {
-            'baseline': {'eight': {'crashed': 1, 'timeout': 1}},
-            'candidate': {'one': {'timeout': 2}}})
+            'baseline': {}, 'candidate': {'one': {'timeout': 2},
+                                          'eight': {'crashed': 1, 'timeout': 1}}})
         self.assertEqual(result['reasons'], [
-            'baseline timed out: eight (1)', 'baseline failed: eight (crashed 1)',
-            'candidate timed out: one (2)', 'missing bit-identity receipt: one, eight'])
+            'candidate timed out: eight (1), one (2)', 'candidate failed: eight (crashed 1)',
+            fp.FAILED_ATTEMPT])
         # The design itself was followed: no batch was replaced or repeated.
         self.assertEqual(result['evidence']['fixed_pair_design'], 'pass')
+        # A failed side is named apart from a timed-out one, and the other
+        # endpoints' receipts and timing do not rescue the attempt.
         failed_only = runs(design)
         incomplete(failed_only[1], 'eight', 0, 'failed')
         result = self.retain(protocol, failed_only)
+        self.assertEqual(result['disposition'], 'ineligible')
+        self.assertEqual(result['evidence']['bit_identity'], {'one': 'pass'})
         self.assertEqual(result['reasons'], [
-            'candidate failed: eight (failed 1)', 'missing bit-identity receipt: eight'])
-        self.assertEqual(self.retain(protocol)['incomplete_batches'], {})
+            'candidate failed: eight (failed 1)', fp.FAILED_ATTEMPT])
+        timed_out_only = runs(design)
+        incomplete(timed_out_only[1], 'one', 19, 'timeout')
+        self.assertEqual(self.retain(protocol, timed_out_only)['reasons'], [
+            'candidate timed out: one (1)', fp.FAILED_ATTEMPT])
+
+    def test_candidate_incomplete_batch_reports_a_differing_output_too(self):
+        protocol = declaration()
+        pair_runs = runs(fp.experiment(protocol))
+        incomplete(pair_runs[1], 'one', 2, 'unsupported')
+        pair_runs[1]['batches'][-1]['response']['diagnostics']['decode_output']['sha256'] = \
+            'b' * 64
+        result = self.retain(protocol, pair_runs)
+        self.assertEqual(result['disposition'], 'ineligible')
+        self.assertEqual(result['reasons'], [
+            'candidate failed: one (unsupported 1)', 'output differs from the baseline: eight',
+            fp.FAILED_ATTEMPT])
+
+    def test_receipt_missing_beside_a_candidate_incomplete_batch_is_blocked(self):
+        protocol = declaration()
+        pair_runs = runs(fp.experiment(protocol))
+        incomplete(pair_runs[1], 'one', 2, 'timeout')
+        # An `ok` batch without a digest is missing evidence, not a failure.
+        for b in pair_runs[0]['batches']:
+            if b['case_id'] == 'eight':
+                b['response']['diagnostics'] = {}
+                break
+        result = self.retain(protocol, pair_runs)
+        self.assertEqual(result['disposition'], 'blocked')
+        self.assertEqual(result['reasons'], ['missing bit-identity receipt: eight'])
+
+    def test_baseline_incomplete_batch_invalidates_the_session(self):
+        protocol = declaration()
+        design = fp.experiment(protocol)
+        invalid = 'session invalid: it counts against the session cap but not as an attempt'
+        for status in ('timeout', 'failed', 'crashed'):
+            with self.subTest(status=status):
+                pair_runs = runs(design)
+                incomplete(pair_runs[0], 'eight', 4, status)
+                result = self.retain(protocol, pair_runs)
+                self.assertEqual(result['disposition'], 'blocked')
+                self.assertEqual(result['incomplete_batches'], {
+                    'baseline': {'eight': {status: 1}}, 'candidate': {}})
+                named = 'timed out: eight (1)' if status == 'timeout' \
+                    else f'failed: eight ({status} 1)'
+                self.assertEqual(result['reasons'], ['baseline ' + named, invalid])
+        # Whatever the candidate shows, the baseline side decides first; the
+        # record still keeps both sides.
+        both = runs(design)
+        incomplete(both[0], 'eight', 5, 'crashed')
+        incomplete(both[0], 'eight', 6, 'timeout')
+        incomplete(both[1], 'one', 3, 'timeout')
+        result = self.retain(protocol, both)
+        self.assertEqual(result['disposition'], 'blocked')
+        self.assertEqual(result['incomplete_batches'], {
+            'baseline': {'eight': {'crashed': 1, 'timeout': 1}},
+            'candidate': {'one': {'timeout': 1}}})
+        self.assertEqual(result['reasons'], [
+            'baseline timed out: eight (1)', 'baseline failed: eight (crashed 1)', invalid])
+
+    def test_incomplete_batch_record_has_the_helper_evidence_shape(self):
+        """The workspace helper reads this record as `evidence["incomplete_batches"]`."""
+        protocol = declaration()
+        complete = self.retain(protocol)
+        self.assertEqual(complete['incomplete_batches'], {'baseline': {}, 'candidate': {}})
+        pair_runs = runs(fp.experiment(protocol))
+        incomplete(pair_runs[0], 'one', 0, 'timeout')
+        incomplete(pair_runs[1], 'one', 1, 'failed')
+        incomplete(pair_runs[1], 'eight', 2, 'failed')
+        incomplete(pair_runs[1], 'eight', 3, 'failed')
+        record = self.retain(protocol, pair_runs)['incomplete_batches']
+        self.assertEqual(record, json.loads(json.dumps(record)))
+        # The helper's own conditions: exactly the two sides, register endpoints
+        # only, and a nonempty status count map without `ok` and with positive counts.
+        self.assertEqual(set(record), set(fp.SIDES))
+        for per_endpoint in record.values():
+            self.assertLessEqual(set(per_endpoint), {'one', 'eight'})
+            for statuses in per_endpoint.values():
+                self.assertTrue(statuses)
+                self.assertNotIn('ok', statuses)
+                self.assertTrue(all(isinstance(k, str) and k for k in statuses))
+                self.assertTrue(all(type(n) is int and n > 0 for n in statuses.values()))
+        self.assertEqual(record['candidate'], {'one': {'failed': 1}, 'eight': {'failed': 2}})
 
     def test_undefined_interval_counts_as_a_failed_attempt(self):
         protocol = declaration()
@@ -229,11 +315,11 @@ class Assessment(unittest.TestCase):
         result = self.retain(protocol, compared=compared)
         self.assertEqual(result['disposition'], 'ineligible')
         self.assertEqual(result['reasons'], [
-            'time rule not met, relative interval undefined (inconclusive), '
-            'counted as a failed attempt: eight'])
+            'time rule not met, relative interval undefined (inconclusive): eight',
+            fp.FAILED_ATTEMPT])
         # Memory is still assessed on that endpoint.
         compared['cases'][1]['candidate_measurements']['peak_rss_bytes'] = 1101
-        self.assertEqual(len(self.retain(protocol, compared=compared)['reasons']), 2)
+        self.assertEqual(len(self.retain(protocol, compared=compared)['reasons']), 3)
         # A defined but straddling inconclusive interval is judged on its upper bound.
         straddling = comparison(['one', 'eight'], upper=0.04, verdict='inconclusive')
         self.assertEqual(self.retain(protocol, compared=straddling)['disposition'],
