@@ -71,6 +71,7 @@ pixel payloads or secrets.
 [Caller-boundary mechanism experiment](docs/classic-forward53-caller-boundary.md) records the completed three-arm result with no supported intervention benefit and unchanged production.
 [Finite entropy result](docs/classic-entropy-hot-loop-results.md) records the rejected decoder decision-path variants and retained independent oracle.
 [Retained D2 confirmation](docs/mq-d2-incremental-confirmation-results.md) records its fresh not-selected outcome under the incremental policy.
+[Engine-route discovery gap probe](docs/engine-route-gap-probe.md) compares routed decodes with the forced general path on realistic inputs; discovery evidence only.
 [RarePlanes calibration](docs/rareplanes-calibration.md) describes the bounded
 full-location real-scene probe.
 
