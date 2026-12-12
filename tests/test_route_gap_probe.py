@@ -15,11 +15,13 @@ fp = probe.fixed_pair
 
 def authored_root(root):
     """Small authored bytes at every store path; the declaration only hashes them."""
-    for stream, reference, *_ in probe.PRODUCTS.values():
-        for relative in (stream, reference):
-            path = Path(root) / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(relative.encode())
+    relatives = [r for stream, reference, *_ in probe.PRODUCTS.values()
+                 for r in (stream, reference)]
+    relatives += [partial[-1] for partial in probe.PARTIALS.values()]
+    for relative in relatives:
+        path = Path(root) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(relative.encode())
 
 
 def batch(case_id, round_, index, digest, ns, rss, route, window=None, status='ok'):
@@ -36,22 +38,37 @@ class Declaration(unittest.TestCase):
     def test_register_covers_every_operation_at_one_and_eight_workers(self):
         with tempfile.TemporaryDirectory() as root:
             authored_root(root)
-            protocol = probe.declaration(root, 25_000)
+            protocol = probe.declaration(root, 17_000)
         ids = [e['id'] for e in protocol['endpoints']]
         self.assertEqual(len(ids), 2 * len(probe.OPERATIONS))
+        self.assertEqual(len(ids), 20)
         self.assertEqual(protocol['acceptance'], {'policy': fp.DISCOVERY, 'pairs': 5})
         self.assertEqual(protocol['environment_tags']['evidence'], 'discovery')
-        for stem, key, access, window in probe.OPERATIONS:
+        for stem, key, access, window, partial in probe.OPERATIONS:
             for workers in (1, 8):
                 endpoint = protocol['endpoints'][ids.index(f'{stem}-t{workers}')]
                 self.assertEqual(endpoint['threads'], workers)
                 self.assertEqual(endpoint['settings']['access'], access)
                 self.assertEqual(endpoint['settings'].get('window'), window)
-                stream, reference = probe.PRODUCTS[key][:2]
+                stream, reference, width, height = probe.PRODUCTS[key][:4]
                 self.assertEqual(endpoint['input']['provenance'], {'store_path': stream})
                 self.assertEqual(endpoint['input']['sha256'],
                                  hashlib.sha256(stream.encode()).hexdigest())
+                self.assertEqual((endpoint['image']['width'], endpoint['image']['height']),
+                                 (width, height))
+                if partial is not None:
+                    region, reduction, width, height, reference = probe.PARTIALS[partial]
+                    self.assertEqual(endpoint['output'].get('region'), region)
+                    self.assertEqual(endpoint['output']['reduction'], reduction)
+                    self.assertEqual(endpoint['settings']['access'], 'decode')
+                else:
+                    self.assertEqual(endpoint['output']['reduction'], 0)
+                    self.assertNotIn('region', endpoint['output'])
+                self.assertEqual((endpoint['output']['image']['width'],
+                                  endpoint['output']['image']['height']), (width, height))
                 self.assertEqual(endpoint['reference']['provenance'], {'store_path': reference})
+                self.assertEqual(endpoint['reference']['sha256'],
+                                 hashlib.sha256(reference.encode()).hexdigest())
                 lossless = key != 'vegas'
                 self.assertEqual(endpoint['output']['lossless'], lossless)
                 self.assertEqual(endpoint['output']['minimum_psnr_db'],
@@ -59,29 +76,38 @@ class Declaration(unittest.TestCase):
 
     def test_inputs_stay_inside_the_approved_stores(self):
         stores = ('rareplanes-expanded-v1/', 'spacenet-psrgb16-v1/')
-        for stream, reference, *_ in probe.PRODUCTS.values():
-            for relative in (stream, reference):
-                self.assertTrue(relative.startswith(stores), relative)
-                self.assertNotIn('Khartoum', relative)
-                self.assertNotIn('..', Path(relative).parts)
+        relatives = [r for stream, reference, *_ in probe.PRODUCTS.values()
+                     for r in (stream, reference)]
+        for relative in relatives:
+            self.assertTrue(relative.startswith(stores), relative)
+        # Derivative references come only from the decision 17 child, never `-v1`.
+        for *_request, relative in probe.PARTIALS.values():
+            self.assertTrue(relative.startswith(probe.PARTIAL_REFERENCES + '/'), relative)
+            self.assertTrue(probe.PARTIAL_REFERENCES.startswith('rareplanes-expanded-v1/'))
+            self.assertTrue(probe.PARTIAL_REFERENCES.endswith('-v2'))
+            relatives.append(relative)
+        for relative in relatives:
+            self.assertNotIn('Khartoum', relative)
+            self.assertNotIn('..', Path(relative).parts)
 
     def test_admission_bounds_the_declared_worst_case(self):
         with tempfile.TemporaryDirectory() as root:
             authored_root(root)
-            # 25 s for both sides of 5 pairs of 14 endpoints is 3500 s of 3600 s.
-            probe.declaration(root, 25_000)
+            # 200 processes (both sides of 5 pairs of 20 endpoints) at 17.6 s plus
+            # 100 ms each, and 60 s for the session, is exactly 3600 s.
+            probe.declaration(root, 17_600)
             with self.assertRaisesRegex(ValueError, 'admission refused'):
-                probe.declaration(root, 26_000)
+                probe.declaration(root, 17_601)
 
     def test_a_missing_store_file_refuses_the_declaration(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(FileNotFoundError):
-                probe.declaration(root, 25_000)
+                probe.declaration(root, 17_000)
 
     def test_route_experiment_is_the_frozen_design(self):
         with tempfile.TemporaryDirectory() as root:
             authored_root(root)
-            protocol = probe.declaration(root, 25_000)
+            protocol = probe.declaration(root, 17_000)
         self.assertEqual(probe.routes_experiment(protocol), fp.experiment(protocol))
 
 
@@ -130,7 +156,7 @@ class Report(unittest.TestCase):
     def test_rows_carry_identity_time_memory_receipt_and_route(self):
         with tempfile.TemporaryDirectory() as root:
             authored_root(root)
-            protocol = probe.declaration(root, 25_000)
+            protocol = probe.declaration(root, 17_000)
             output, routes = self.retained(root, protocol)
             summary, table = probe.report(output, routes['main'], routes['probe'])
         rows = table.splitlines()[2:]
@@ -145,6 +171,12 @@ class Report(unittest.TestCase):
         self.assertEqual(first[5:9], ['3.0', '6.0', '5', '5'])
         self.assertEqual(first[9], 'fail')
         self.assertEqual(first[10:], ['owned-baseline', 'general-part1 |'])
+        region = next(r for r in rows if 'region-2048-t1' in r).split(' | ')
+        self.assertEqual(region[2], '2048x2048x3 u8')
+        self.assertEqual(region[3], 'decode region (1401, 352)')
+        reduced = next(r for r in rows if 'reduced-1-t8' in r).split(' | ')
+        self.assertEqual(reduced[2], '2426x1376x1 u16')
+        self.assertEqual(reduced[3], 'decode reduction 1')
         walk = next(r for r in rows if 'indexed-walk-256-t8' in r).split(' | ')
         self.assertEqual(walk[3], 'indexed_window_walk 256')
         self.assertEqual(walk[9], 'pass')
@@ -154,7 +186,7 @@ class Report(unittest.TestCase):
     def test_incomplete_sides_and_absent_routes_are_stated(self):
         with tempfile.TemporaryDirectory() as root:
             authored_root(root)
-            protocol = probe.declaration(root, 25_000)
+            protocol = probe.declaration(root, 17_000)
             output, routes = self.retained(root, protocol, probe_status='failed')
             (routes['probe'] / protocol['endpoints'][1]['id'] / 'run.json').unlink()
             _summary, table = probe.report(output, routes['main'], routes['probe'])

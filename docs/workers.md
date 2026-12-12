@@ -89,8 +89,9 @@ profile and the classic comparison worker.
 `parallel` is enabled. Each batch process sizes the process-global Rayon pool
 to the requested thread budget and issues every codec call from its ordinary
 main thread, never from inside a pool. A call made inside `ThreadPool::install`
-meets the codec's nested-call guard and runs its parallel paths serially, so
-an earlier worker's local pool measured no parallel work at any budget. Every
+meets the codec's nested-call guard, so in an earlier worker, which called the
+codec inside a local pool, the guarded parallel paths ran serially at every
+budget. Every
 response records this context in `diagnostics.execution_context`: `kind`
 (`direct_global`), `global_threads` and `caller_in_rayon_pool`. This bounds
 available workers, without claiming that every codec route can use all of them. OpenJPEG receives its public thread-budget setting.
