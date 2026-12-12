@@ -29,21 +29,38 @@ classic `decode` with the headline access and packed interleaved output:
 | `mansfield-rgb8-region-2048-t{1,8}` | region | Mansfield RGB8, style 0 | `decode_partial` of region (1401, 352), 2048×2048 |
 | `mansfield-pan16-layers-1-t{1,8}` | layer-limited | Mansfield PAN16, style 0 | `decode` with `max_quality_layers` 1, 4851×2752 |
 
-The inputs are the recorded protocol inputs that R11 serves and the benchmark
-workers admit: the `rareplanes-expanded-v1` real-scene classic streams, the
-development set's Mansfield `94_104001000B823500` streams and the regression
-set's Tok `105_104001002F92BB00` streams, in code-block style 0 and style 1
-(selective arithmetic-coding bypass). All are single-tile, single-layer,
-reversible 5/3 streams with two decomposition levels, which is the profile R11
-serves. The tenth such stream, Mansfield MS16 style 1, is not in the register:
-the workers' native eight-band admission
-([native MSI](native-msi.md)) refuses any coding override, including style
-1's bypass flag, so every batch of it is `unsupported` and could carry no
-bit-identity receipt. R11's bypass decoding stays covered by the four other
-style 1 inputs, and its eight-component path by MS16 style 0. PAN16 is one unsigned 16-bit
-component, RGB8 and RGB16 three unsigned components and MS16 eight unsigned
-16-bit components. The whole-image PAN16 and RGB8 Mansfield style 0 endpoints
-are P1's gap-probe endpoints. Each asset is named by its store path relative
+The inputs are the Mansfield and Tok streams of the recorded real-scene
+classic protocol ([real-scene classic](real-scene-classic.md)) that R11 serves
+and the benchmark workers admit: the development role's Mansfield
+`94_104001000B823500` streams and the regression role's Tok
+`105_104001002F92BB00` streams in `rareplanes-expanded-v1`, in code-block
+style 0 and style 1 (selective arithmetic-coding bypass). All are single-tile,
+single-layer, reversible 5/3 streams with two decomposition levels, which is
+the profile R11 serves. PAN16 is one unsigned 16-bit component, RGB8 and RGB16
+three unsigned components and MS16 eight unsigned 16-bit components. The
+whole-image PAN16 and RGB8 Mansfield style 0 endpoints are P1's gap-probe
+endpoints.
+
+Two sets of recorded inputs are not in the register:
+
+- **Mansfield MS16 style 1.** The workers' native eight-band admission
+  ([native MSI](native-msi.md)) refuses any coding override, including style
+  1's bypass flag, so every batch of it is `unsupported` and could carry no
+  bit-identity receipt. R11's bypass decoding stays covered by the four other
+  style 1 inputs, and its eight-component path by MS16 style 0.
+- **The validation role's Boca Raton `106_10400100413CDF00` streams**
+  (`real-scene-viewing-classic-validation-v1`, the same four products in both
+  styles). The programme's R11 register brief names the Mansfield and Tok
+  inputs, and the Boca streams were neither route-probed nor timed for it.
+  Adding them would also not fit one session: 36 endpoints admit a batch
+  timeout of at most about 4.8 seconds within the two-hour window, little
+  headroom over the likely one-worker batch of Boca RGB8: at 5577×5036 it has
+  about 1.7 times the pixels of Tok RGB8, whose slowest batch below took 2.5
+  seconds. This register therefore
+  supports a retirement claim over the Mansfield and Tok inputs only, not over
+  every recorded protocol input.
+
+Each asset is named by its store path relative
 to the testdata artefacts root and by SHA-256:
 
 | Store path | SHA-256 |
@@ -94,7 +111,9 @@ in `rareplanes-expanded-v1` carries a single layer. The endpoint therefore
 exercises R11's limited dispatch on a realistic input with a limit that
 retains every layer. The Emuella worker's `max_quality_layers` setting
 ([workers](workers.md#emuella-decode-accesses)) carries the limit into
-`decode`.
+`decode`. The reported route name, `owned-baseline`, does not distinguish R11's
+limited branch from its unlimited one, and the worker's own tests, on
+single-layer authored streams, show only that a limited case decodes exactly.
 
 ## Admission
 
