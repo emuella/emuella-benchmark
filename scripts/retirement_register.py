@@ -10,6 +10,11 @@ for `fixed_pair.py run`. `verify` checks that a retained fixed-pair output ran
 exactly the frozen register. Neither command changes, copies or publishes a
 store file.
 
+Two registers are committed: P4's, for the prepared-family routes R12, R20
+and R23 (the default), and P5's, for R11 (`owned-baseline`), selected with
+`--register`. P5's one derivative reference is P4's region reference, read in
+place; it generates none.
+
 `references` generates the register's derivative references, the region and
 reduced outputs that no approved product holds, as new files in one new child
 of `rareplanes-expanded-v1` (the programme's settled decision 17: local, under
@@ -34,6 +39,7 @@ SPEC.loader.exec_module(fixed_pair)
 
 ROOT = Path(__file__).resolve().parents[1]
 P4 = ROOT / "docs/evidence/engine-route-p4-retirement-register.json"
+P5 = ROOT / "docs/evidence/engine-route-p5-retirement-register.json"
 # The one new child of the approved store that holds the derivative references.
 DERIVED = "rareplanes-expanded-v1/engine-route-p4-partial-references-v2"
 # The store's retained CC BY-SA 4.0 notice, as its rights review recorded it.
@@ -247,7 +253,8 @@ def references(testdata, build, path=P4):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--register", type=Path, default=P4,
-                        help="the frozen register (default: the P4 register)")
+                        help="the frozen register (default: the P4 register; P5's is "
+                        "docs/evidence/engine-route-p5-retirement-register.json)")
     commands = parser.add_subparsers(dest="command", required=True)
     bind = commands.add_parser("declare", help="write the runnable declaration")
     bind.add_argument("--testdata", type=Path, required=True,

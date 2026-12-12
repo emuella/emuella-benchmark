@@ -125,4 +125,6 @@ store-relative path, so it carries no machine path. `declare --testdata ROOT
 OUT` refuses any store file whose SHA-256 differs from the frozen identity and
 writes the runnable declaration; `verify OUT` checks that a retained run froze
 exactly the committed register. The
-[engine-route retirement register](engine-route-retirement.md) is the first.
+[engine-route retirement register](engine-route-retirement.md) is the first and
+the default; `--register` selects another, such as the
+[R11 retirement register](engine-route-p5-retirement.md).

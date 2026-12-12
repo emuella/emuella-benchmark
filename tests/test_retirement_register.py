@@ -1,4 +1,4 @@
-"""The frozen P4 retirement register and its binding to authored stores; no codec is run."""
+"""The frozen P4 and P5 retirement registers and their binding to authored stores; no codec is run."""
 import copy
 import hashlib
 import importlib.util
@@ -97,15 +97,128 @@ class FrozenP4Register(unittest.TestCase):
                     rr.load_frozen(frozen)
 
 
+DEVELOPMENT = 'rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/'
+REGRESSION = 'rareplanes-expanded-v1/real-scene-viewing-classic-regression-v1/streams/'
+FINAL = 'rareplanes-expanded-v1/prepared-final/'
+MANSFIELD, TOK = '94_104001000B823500', '105_104001002F92BB00'
+P5_IDENTITIES = {
+    f'{DEVELOPMENT}{MANSFIELD}-MS16-style0.j2k':
+        '19b8b3e545fe2dd9d7789c5ae2dbc6893111ac5c9aab7e2dea70c8f88713f319',
+    f'{DEVELOPMENT}{MANSFIELD}-PAN16-style0.j2k':
+        'edc93d3ed08b4c3e8ee5a619079d3995f6416dc65874ecf767b14761390ee713',
+    f'{DEVELOPMENT}{MANSFIELD}-PAN16-style1.j2k':
+        '2b757758be6b4be2f29dd1af5b10a5d44e6894bc4ef296f23fbbad2e94a276c7',
+    f'{DEVELOPMENT}{MANSFIELD}-RGB16-style0.j2k':
+        'ae846b763aa7a6016772ab2fce5711cb68f739568bec89529bb604bdce2449cc',
+    f'{DEVELOPMENT}{MANSFIELD}-RGB16-style1.j2k':
+        '9e444c320a97937863a45d4fad62b691e9df6c769a51c484bfb2c0f4afcd74d0',
+    f'{DEVELOPMENT}{MANSFIELD}-RGB8-style0.j2k':
+        '7597ea19ecbae88a95afb53941291c3bd601c8340e8e5117cf6943905724fbbc',
+    f'{DEVELOPMENT}{MANSFIELD}-RGB8-style1.j2k':
+        'b6f438af686ac459e0e22cfe250b5915310549d37be02ad709abde14cc16fd76',
+    f'{REGRESSION}{TOK}-RGB8-style0.j2k':
+        'a8a451ea5546191ae6d9f93d01f8f77b6a805a7bcf751aae5ce4a0d7fd53f3b1',
+    f'{REGRESSION}{TOK}-RGB8-style1.j2k':
+        'f51c171520d37b34df93791a18ae9d6e89916ee9a8477b414be98e25723bd052',
+    f'{FINAL}{MANSFIELD}/MS16.raw':
+        'aa82d48ac75adc0424759a8522f94ae93a58559917a66ea0d2d63bb93d5aa687',
+    f'{FINAL}{MANSFIELD}/PAN16.raw':
+        '6d2a3d930510b887641bff4c7aec491181828e5eabe950447088cb481f13e90c',
+    f'{FINAL}{MANSFIELD}/RGB16.raw':
+        '11b98f162a80c8d45a50f2ca3f1bc4e8b6d763aa4cc4af6401f340244b074573',
+    f'{FINAL}{MANSFIELD}/RGB8.raw':
+        '4b3b0f7baf1b13d65fff072ad1f52c7861388463a9b349918b3324d494660fd1',
+    f'{FINAL}{TOK}/RGB8.raw':
+        'b9e235b021ae5780242804fa52df39522dda9560836f31407a178bf5145b248c',
+    f'{rr.DERIVED}/{REGION}': REGION_SHA256}
+
+
+def image(width, height, components, precision):
+    return dict(width=width, height=height, components=components, precision=precision,
+                signed=False)
+
+
+class FrozenP5Register(unittest.TestCase):
+    def setUp(self):
+        self.protocol = rr.load_frozen(rr.P5)
+
+    def test_register_is_the_p5_r11_design(self):
+        protocol = self.protocol
+        self.assertEqual(protocol['acceptance'], dict(
+            policy=fp.RETIREMENT, pairs=20, time_upper_bound=0.05, rss_percent=110))
+        self.assertEqual((protocol['timeout_ms'], protocol['max_observation_seconds']),
+                         (7000, 7200))
+        self.assertEqual(protocol['environment_tags']['routes'], 'R11')
+        # (7 s + 0.1 s) x 880 processes + 60 s = 6,308 s, inside the two-hour window.
+        self.assertEqual(fp.validate(protocol), 20)
+        expected = []
+        # The workers' native eight-band admission refuses MS16 style 1.
+        for product in ('PAN16', 'RGB8', 'RGB16', 'MS16'):
+            for style in (0,) if product == 'MS16' else (0, 1):
+                expected.append((f'mansfield-{product.lower()}-style{style}',
+                                 f'{DEVELOPMENT}{MANSFIELD}-{product}-style{style}.j2k',
+                                 f'{FINAL}{MANSFIELD}/{product}.raw', {}))
+        for style in (0, 1):
+            expected.append((f'tok-rgb8-style{style}', f'{REGRESSION}{TOK}-RGB8-style{style}.j2k',
+                             f'{FINAL}{TOK}/RGB8.raw', {}))
+        expected.append(('mansfield-rgb8-region-2048', f'{DEVELOPMENT}{RGB8}',
+                         f'{rr.DERIVED}/{REGION}', {}))
+        expected.append(('mansfield-pan16-layers-1', f'{DEVELOPMENT}{PAN16}',
+                         f'{FINAL}{MANSFIELD}/PAN16.raw', dict(max_quality_layers=1)))
+        self.assertEqual(
+            [(e['id'], e['input']['path'], e['reference']['path'], e['settings'], e['threads'])
+             for e in protocol['endpoints']],
+            [(f'{stem}-t{threads}', stream, reference,
+              dict(access='decode', coding='classic', **settings), threads)
+             for stem, stream, reference, settings in expected for threads in (1, 8)])
+
+    def test_endpoints_read_the_approved_stores_and_p4s_region_reference(self):
+        products = dict(MS16=image(1213, 688, 8, 16), PAN16=image(4851, 2752, 1, 16),
+                        RGB16=image(1213, 688, 3, 16), RGB8=image(4851, 2752, 3, 8))
+        for endpoint in self.protocol['endpoints']:
+            output = endpoint['output']
+            self.assertEqual((endpoint['operation'], output['lossless'], output['layout'],
+                              output['reduction']), ('decode', True, 'interleaved', 0))
+            for asset in (endpoint['input'], endpoint['reference']):
+                self.assertEqual(asset['sha256'], P5_IDENTITIES[asset['path']], asset['path'])
+            name = Path(endpoint['input']['path']).name
+            declared = image(10651, 1581, 3, 8) if name.startswith(TOK) \
+                else products[name.split('-')[1]]
+            self.assertEqual(endpoint['image'], declared, endpoint['id'])
+            if endpoint['id'].startswith('mansfield-rgb8-region-2048-'):
+                self.assertEqual((output['region'], output['image']), (
+                    dict(x=1401, y=352, width=2048, height=2048),
+                    dict(declared, width=2048, height=2048)))
+            else:
+                self.assertIsNone(output.get('region'), endpoint['id'])
+                self.assertEqual(output['image'], declared, endpoint['id'])
+        self.assertEqual({asset['path'] for asset in rr.assets(self.protocol)},
+                         set(P5_IDENTITIES))
+
+    def test_the_region_reference_answers_p4s_identical_request(self):
+        # P5 creates no derivative data: its one partial reference is P4's,
+        # generated for exactly the same request.
+        p4, p5 = rr.derived(rr.load_frozen()), rr.derived(self.protocol)
+        self.assertEqual(list(p5), [f'{rr.DERIVED}/{REGION}'])
+        self.assertEqual(p5[f'{rr.DERIVED}/{REGION}'], p4[f'{rr.DERIVED}/{REGION}'])
+
+    def test_documentation_records_the_committed_sha256(self):
+        digest = rr.sha256_file(rr.P5)
+        document = (rr.ROOT / 'docs/engine-route-p5-retirement.md').read_text()
+        self.assertIn(f'`{digest}`', document)
+
+
 class Binding(unittest.TestCase):
     """`declare` and `verify` against an authored store tree."""
+
+    REGISTER = rr.P4
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.testdata = self.root / 'artefacts'
-        protocol = rr.load_frozen()
+        protocol = rr.load_frozen(self.REGISTER)
         for asset in rr.assets(protocol):
             located = self.testdata / asset['path']
             located.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +265,20 @@ class Binding(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'did not freeze'):
             rr.verify(self.retained(window), self.frozen)
 
+
+
+class BindingP5(Binding):
+    """The same binding checks for the P5 register, which refuses P4's runs."""
+
+    REGISTER = rr.P5
+
+    def test_verify_refuses_the_other_register(self):
+        p4 = Binding('test_verify_accepts_only_the_frozen_register')
+        p4.setUp()
+        self.addCleanup(p4.doCleanups)
+        retained = p4.retained(rr.declare(p4.testdata, p4.frozen))
+        with self.assertRaisesRegex(ValueError, 'did not freeze'):
+            rr.verify(retained, self.frozen)
 
 # Stands in for `emuella-worker --export-reference`: writes the bytes FAKE_EXPORT
 # names for the case's id and reports them as the worker does.
