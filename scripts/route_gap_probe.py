@@ -28,6 +28,9 @@ WORKERS = (1, 8)
 PAIRS = 5
 MANSFIELD = "rareplanes-expanded-v1/real-scene-viewing-classic-development-v1/streams/94_104001000B823500"
 MANSFIELD_REFERENCE = "rareplanes-expanded-v1/prepared-final/94_104001000B823500"
+# The local derivative child of settled decision 17 that holds the partial
+# references; the superseded `-v1` child is never read.
+PARTIAL_REFERENCES = "rareplanes-expanded-v1/engine-route-p4-partial-references-v2"
 VEGAS = "spacenet-psrgb16-v1/lossy-vegas-candidate/representation/payload.j2c"
 VEGAS_REFERENCE = "spacenet-psrgb16-v1/prepared-candidate/RGB-PanSharpen_AOI_2_Vegas_img1454.raw"
 # Lossy Vegas output is checked against its prepared source. Against the 16-bit
@@ -40,15 +43,29 @@ PRODUCTS = {
     "rgb16": (MANSFIELD + "-RGB16-style0.j2k", MANSFIELD_REFERENCE + "/RGB16.raw", 1213, 688, 3, 16),
     "vegas": (VEGAS, VEGAS_REFERENCE, 1300, 1300, 3, 16),
 }
-# One or more endpoints per consumer operation: (stem, product, access, window).
+# Partial requests of the headline `decode` access, which calls
+# `decode_partial`, with their references in the derivative child:
+# (region, reduction, output width, output height, reference).
+PARTIALS = {
+    "region-2048": (dict(x=1401, y=352, width=2048, height=2048), 0, 2048, 2048,
+                    PARTIAL_REFERENCES
+                    + "/94_104001000B823500-RGB8-style0-region-1401-352-2048x2048.raw"),
+    "reduced-1": (None, 1, 2426, 1376,
+                  PARTIAL_REFERENCES + "/94_104001000B823500-PAN16-style0-reduced-1.raw"),
+}
+# One or more endpoints per consumer operation:
+# (stem, product, access, window, partial request or None).
 OPERATIONS = (
-    ("mansfield-pan16-decode", "pan16", "decode", None),
-    ("mansfield-rgb8-decode", "rgb8", "decode", None),
-    ("mansfield-rgb8-decode-into", "rgb8", "decode_into", None),
-    ("mansfield-rgb16-indexed-walk-256", "rgb16", "indexed_window_walk", 256),
-    ("mansfield-rgb16-window-sequence-256", "rgb16", "workspace_window_sequence", 256),
-    ("vegas-ht-lossy-decode", "vegas", "decode", None),
-    ("vegas-ht-lossy-window-sequence-256", "vegas", "workspace_window_sequence", 256),
+    ("mansfield-pan16-decode", "pan16", "decode", None, None),
+    ("mansfield-rgb8-decode", "rgb8", "decode", None, None),
+    ("mansfield-rgb8-decode-into-planar", "rgb8", "decode_into_planar", None, None),
+    ("mansfield-rgb16-indexed-walk-256", "rgb16", "indexed_window_walk", 256, None),
+    ("mansfield-rgb16-source-walk-256", "rgb16", "source_window_walk", 256, None),
+    ("mansfield-rgb16-window-sequence-256", "rgb16", "workspace_window_sequence", 256, None),
+    ("mansfield-rgb8-region-2048", "rgb8", "decode", None, "region-2048"),
+    ("mansfield-pan16-reduced-1", "pan16", "decode", None, "reduced-1"),
+    ("vegas-ht-lossy-decode", "vegas", "decode", None, None),
+    ("vegas-ht-lossy-window-sequence-256", "vegas", "workspace_window_sequence", 256, None),
 )
 
 
@@ -71,22 +88,33 @@ def endpoints(root):
     assets = {}
     for key, (stream, reference, *_rest) in PRODUCTS.items():
         assets[key] = (asset(root, stream), asset(root, reference))
+    for key, (*_request, reference) in PARTIALS.items():
+        assets[key] = asset(root, reference)
     register = []
-    for stem, key, access, window in OPERATIONS:
+    for stem, key, access, window, partial in OPERATIONS:
         _stream, _reference, width, height, components, precision = PRODUCTS[key]
         lossless = key != "vegas"
         image = dict(width=width, height=height, components=components, precision=precision,
                      signed=False)
+        output = dict(colour="native", layout="interleaved", container="j2k",
+                      lossless=lossless, reduction=0, image=image,
+                      minimum_psnr_db=None if lossless else VEGAS_PSNR_FLOOR_DB)
+        reference = assets[key][1]
+        if partial is not None:
+            region, reduction, out_width, out_height, _path = PARTIALS[partial]
+            output.update(reduction=reduction,
+                          image=dict(image, width=out_width, height=out_height))
+            if region is not None:
+                output["region"] = region
+            reference = assets[partial]
         settings = {"coding": "classic" if lossless else "ht", "access": access}
         if window is not None:
             settings["window"] = window
         for workers in WORKERS:
             register.append(dict(
-                id=f"{stem}-t{workers}", input=assets[key][0], reference=assets[key][1],
+                id=f"{stem}-t{workers}", input=assets[key][0], reference=reference,
                 image=image, operation="decode", settings=settings, threads=workers,
-                output=dict(colour="native", layout="interleaved", container="j2k",
-                            lossless=lossless, reduction=0, image=image,
-                            minimum_psnr_db=None if lossless else VEGAS_PSNR_FLOOR_DB)))
+                output=output))
     return register
 
 
@@ -161,9 +189,14 @@ def report(output, baseline_routes, probe_routes):
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for endpoint in register["protocol"]["endpoints"]:
-        case_id, image = endpoint["id"], endpoint["image"]
-        settings = endpoint["settings"]
+        case_id, output_spec = endpoint["id"], endpoint["output"]
+        image, settings = output_spec["image"], endpoint["settings"]
         access = settings["access"] + (f" {settings['window']}" if "window" in settings else "")
+        region = output_spec.get("region")
+        if region is not None:
+            access += f" region ({region['x']}, {region['y']})"
+        if output_spec.get("reduction"):
+            access += f" reduction {output_spec['reduction']}"
         (main_ns, main_rss), (probe_ns, probe_rss) = (side(r, case_id) for r in runs)
         dimensions = f"{image['width']}x{image['height']}x{image['components']} " \
                      f"u{image['precision']}"
@@ -194,7 +227,7 @@ def main():
     declare = commands.add_parser("declare", help="write the discovery declaration")
     declare.add_argument("--testdata", type=Path, required=True,
                          help="the testdata artefacts root holding the approved stores")
-    declare.add_argument("--timeout-ms", type=int, default=25_000)
+    declare.add_argument("--timeout-ms", type=int, default=17_000)
     declare.add_argument("output", type=Path)
     routes = commands.add_parser("routes", help="write the diagnostic route experiment")
     routes.add_argument("declaration", type=Path)
