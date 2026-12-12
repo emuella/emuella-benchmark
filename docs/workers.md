@@ -188,6 +188,13 @@ interleaved storage takes the general direct write. Both are whole-image only,
 and every access other than `decode` rejects reductions. A missing, misplaced or unaligned access setting is
 `unsupported`; a malformed `window` value fails the batch.
 
+The headline `decode` access, alone, also accepts `max_quality_layers`, an
+integer from 1 to 65535. The worker passes it as the quality-layer limit of
+`decode` or `decode_partial`, and of the route diagnostic below, so a case
+reaches a codec's layer-limited dispatch; the declared output and reference
+must be those of the limited decode. Any other access, and an encode, reject
+it as `unsupported`; a malformed value fails the batch.
+
 Every successful Emuella decode response records
 `diagnostics.decode_output`: the access, the SHA-256 of the decoded output, the
 number of outputs it covers and `headline_verified`. All warm-up and measured

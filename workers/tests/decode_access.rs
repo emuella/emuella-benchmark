@@ -467,6 +467,107 @@ fn a_malformed_window_fails_the_batch() {
     }
 }
 
+fn with_layers(mut c: Case, layers: serde_json::Value) -> Case {
+    c.settings.insert("max_quality_layers".into(), layers);
+    c
+}
+
+#[test]
+fn a_layer_limit_reaches_the_headline_decode_and_its_route() {
+    // The authored streams carry one quality layer, so any admitted limit
+    // returns the whole lossless output, for the whole image and a region.
+    let temp = tempfile::tempdir().unwrap();
+    for (components, precision) in [(1, 16), (3, 8)] {
+        let base = with_access(classic(temp.path(), components, precision), "decode", None);
+        let reference = fs::read(base.reference.as_ref().unwrap().path.clone()).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&reference));
+        for layers in [1, 3] {
+            let limited = with_layers(base.clone(), json!(layers));
+            let response = invoke(temp.path(), limited.clone());
+            assert!(response.correctness.as_ref().unwrap().exact);
+            assert_eq!(output(&response, "decode"), digest);
+            let response = invoke_with(temp.path(), limited, true);
+            assert_eq!(output(&response, "decode"), digest);
+            // As for HT, the routes sit beside `unsupported_reason` when the
+            // prepared diagnostic decode refuses the limit.
+            let observed = response
+                .diagnostics
+                .get("observations")
+                .cloned()
+                .unwrap_or_else(|| serde_json::to_value(&response.diagnostics).unwrap());
+            assert!(
+                observed["headline_route"]
+                    .as_str()
+                    .is_some_and(|route| !route.is_empty()),
+                "{components}x{precision} {layers}: {observed}"
+            );
+        }
+    }
+    let mut region = with_layers(
+        with_access(classic(temp.path(), 3, 8), "decode", None),
+        json!(1),
+    );
+    region.output.region = Some(Region {
+        x: 32,
+        y: 0,
+        width: WIDTH - 32,
+        height: 32,
+    });
+    region.output.image.width = WIDTH - 32;
+    region.output.image.height = 32;
+    let raw = samples(3, 8);
+    let crop: Vec<u8> = (0..32)
+        .flat_map(|y| {
+            let start = (y * WIDTH as usize + 32) * 3;
+            raw[start..start + (WIDTH as usize - 32) * 3].to_vec()
+        })
+        .collect();
+    region.reference = Some(asset(temp.path(), "layer-crop.raw", &crop));
+    let response = invoke(temp.path(), region);
+    assert_eq!(
+        output(&response, "decode"),
+        format!("{:x}", Sha256::digest(&crop))
+    );
+}
+
+#[test]
+fn a_layer_limit_outside_the_headline_decode_is_unsupported() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = classic(temp.path(), 3, 8);
+    for (access, window) in ACCESSES.iter().skip(1) {
+        let response = invoke(
+            temp.path(),
+            with_layers(with_access(base.clone(), access, *window), json!(1)),
+        );
+        assert_eq!(response.status, WorkerStatus::Unsupported, "{access}");
+    }
+    let mut encode = with_layers(base, json!(1));
+    encode.operation = Operation::Encode;
+    encode.input = encode.reference.take().unwrap();
+    encode
+        .settings
+        .insert("decomposition_levels".into(), json!(2));
+    let response = invoke(temp.path(), encode);
+    assert_eq!(response.status, WorkerStatus::Unsupported, "encode");
+}
+
+#[test]
+fn a_malformed_layer_limit_fails_the_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let c = classic(temp.path(), 1, 8);
+    for layers in [json!(0), json!(65536), json!("1"), json!(1.5), json!(-1)] {
+        let response = invoke(temp.path(), with_layers(c.clone(), layers.clone()));
+        assert_eq!(response.status, WorkerStatus::Failed, "{layers}");
+        assert!(
+            response
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("max_quality_layers must be")),
+            "{layers}"
+        );
+    }
+}
+
 /// Run `--export-reference` on `case`, writing `path`; the parsed summary on
 /// success, or the error text on refusal.
 fn export(dir: &Path, case: &Case, path: &Path) -> std::result::Result<serde_json::Value, String> {

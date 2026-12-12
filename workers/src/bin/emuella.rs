@@ -22,8 +22,26 @@ fn error(e: codec::J2kError) -> String {
         text
     }
 }
+/// The case's quality-layer limit, `max_quality_layers`: an integer from 1 to
+/// 65535 on the headline `decode` access of a decode case, or none. The same
+/// limit reaches `decode`, `decode_partial` and the diagnostic route entry
+/// points; every other access and encode refuse it as unsupported.
+fn max_quality_layers(c: &Case) -> Result<Option<u16>> {
+    let Some(value) = c.settings.get("max_quality_layers") else {
+        return Ok(None);
+    };
+    if c.operation != Operation::Decode || string(c, "access", "decode")? != "decode" {
+        return Err("unsupported max_quality_layers: requires the headline decode access".into());
+    }
+    value
+        .as_u64()
+        .filter(|layers| (1..=u64::from(u16::MAX)).contains(layers))
+        .map(|layers| Some(layers as u16))
+        .ok_or_else(|| "max_quality_layers must be an integer in 1..=65535".into())
+}
 fn partial(c: &Case) -> codec::PartialDecodeOptions {
     codec::PartialDecodeOptions::default()
+        .with_max_quality_layers(max_quality_layers(c).ok().flatten())
         .with_region(c.output.region.as_ref().map(|r| codec::Region {
             x: r.x,
             y: r.y,
@@ -80,7 +98,10 @@ fn decode(bytes: &[u8], c: &Case) -> Result<Vec<u8>> {
     let image = if c.output.region.is_some() || c.output.reduction != 0 {
         codec::decode_partial(bytes, &partial(c))
     } else {
-        codec::decode(bytes, &full_options())
+        codec::decode(
+            bytes,
+            &full_options().with_max_quality_layers(max_quality_layers(c)?),
+        )
     }
     .map_err(error)?;
     pixels(image, &c.output.image)
@@ -541,7 +562,10 @@ fn routes(
     let (image, route) = if c.output.region.is_some() || c.output.reduction != 0 {
         emuella_j2k_core::decode_partial_with_route(stream, &partial(c))
     } else {
-        emuella_j2k_core::decode_with_route(stream, &full_options())
+        emuella_j2k_core::decode_with_route(
+            stream,
+            &full_options().with_max_quality_layers(max_quality_layers(c)?),
+        )
     }
     .map_err(error)?;
     if sha256(&pixels(image, &c.output.image)?) != digest {
@@ -689,10 +713,12 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             "target_bpp",
             "access",
             "window",
+            "max_quality_layers",
         ],
     )?;
     let c = &r.case;
     let (access, window) = access(c)?;
+    max_quality_layers(c)?;
     let coding = string(c, "coding", "classic")?;
     if !["classic", "ht"].contains(&coding) {
         return Err("unsupported coding family".into());
