@@ -107,7 +107,8 @@ fn decode(bytes: &[u8], c: &Case) -> Result<Vec<u8>> {
     pixels(image, &c.output.image)
 }
 /// A declared decode access. Every access other than `decode` is verified
-/// against the headline decode of the same case, outside timing.
+/// against the headline decode of the same case, outside timing, unless a
+/// lossless source-backed walk serves a stream that the headline refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Access {
     /// `decode`, or `decode_partial` for a region or reduction.
@@ -138,6 +139,14 @@ impl Access {
             Self::SourceWindowWalk => "source_window_walk",
             Self::WorkspaceWindowSequence => "workspace_window_sequence",
         }
+    }
+    /// Whether a lossless batch of this access stands without its headline
+    /// check when the headline decode fails with `error`: a source-backed walk
+    /// can serve a stream that the same codec's partial decode refuses.
+    fn outserves_headline(self, lossless: bool, error: &str) -> bool {
+        lossless
+            && error.starts_with("unsupported")
+            && matches!(self, Self::IndexedWindowWalk | Self::SourceWindowWalk)
     }
 }
 fn access(c: &Case) -> Result<(Access, Option<u32>)> {
@@ -675,14 +684,7 @@ fn export_reference(c: &Case, path: &std::path::Path) -> Result<serde_json::Valu
     let (routed, route) =
         emuella_j2k_core::decode_partial_with_route(&input, &partial(c)).map_err(error)?;
     let routed_identical = pixels(routed, &c.output.image)? == general;
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| e.to_string())?
-        .write_all(&general)
-        .map_err(|e| e.to_string())?;
+    write_new(path, &general)?;
     Ok(serde_json::json!({
         "sha256": sha256(&general),
         "bytes": general.len(),
@@ -690,6 +692,91 @@ fn export_reference(c: &Case, path: &std::path::Path) -> Result<serde_json::Valu
         "routed_route": route.name(),
         "routed_identical": routed_identical,
     }))
+}
+/// Write a project-authored lossless classic stream for one region `decode`
+/// case at `stream`, the region's reference at `reference`, and describe both.
+///
+/// The case's input provenance names the `recipe` and `layout`; the image is
+/// that recipe over the case's declared geometry ([`generated::encode`]). The
+/// reference is the region as `prepare_part1_decode_from_source` decodes it,
+/// the one request form that, before codec `2d528c3`, served every layout of a
+/// component over 64 Mi samples. The stream is lossless, so that decode of
+/// every row of cells, and the reference, must equal the same area of the
+/// scene; the export is refused otherwise. Neither path may exist, and a
+/// refused case creates neither.
+fn export_generated(
+    c: &Case,
+    stream: &std::path::Path,
+    reference: &std::path::Path,
+) -> Result<serde_json::Value> {
+    // As in `export_reference`, the input stands in for the reference that
+    // this writes. The caller compares the input's declared digest with the
+    // written stream's, which this reports.
+    let mut checked = c.clone();
+    checked.reference = Some(c.input.clone());
+    checked.validate().map_err(|e| e.to_string())?;
+    let provenance = |key| c.input.provenance.get(key).map(String::as_str);
+    let layout = provenance("layout").and_then(generated::Layout::from_name);
+    let (Some(layout), Some(region)) = (layout, &c.output.region) else {
+        return Err("a generated input requires a known layout and an output region".into());
+    };
+    if c.operation != Operation::Decode
+        || c.reference.is_some()
+        || !c.output.lossless
+        || c.output.reduction != 0
+        || c.output.colour != "native"
+        || c.output.container != "j2k"
+        || !c.settings.keys().eq(["coding"])
+        || string(c, "coding", "")? != "classic"
+        || (c.image.components, c.image.precision, c.image.signed) != (1, 16, false)
+        || provenance("recipe") != Some(generated::RECIPE)
+    {
+        return Err(format!(
+            "a generated input requires a lossless native classic region decode case of one \
+             unsigned 16-bit component, with no reference and the recipe {}",
+            generated::RECIPE
+        ));
+    }
+    let encoded = generated::encode(c.image.width, c.image.height, layout)?;
+    check_decode_input(&encoded, c, "classic")?;
+    let decoded = |region: Region| {
+        let mut part = c.clone();
+        part.output.image.width = region.width;
+        part.output.image.height = region.height;
+        let expected = generated::samples(region.x, region.y, region.width, region.height);
+        part.output.region = Some(region);
+        let decoded = source_window_walk(&encoded, &part, &[area(&part)])?;
+        if decoded != expected {
+            return Err("the generated stream does not decode to its scene".to_owned());
+        }
+        Ok(decoded)
+    };
+    for rows in generated::cells(c.image.height) {
+        decoded(Region {
+            x: 0,
+            y: rows.start,
+            width: c.image.width,
+            height: rows.end - rows.start,
+        })?;
+    }
+    let region = decoded(region.clone())?;
+    write_new(stream, &encoded)?;
+    write_new(reference, &region)?;
+    Ok(serde_json::json!({
+        "stream": { "sha256": sha256(&encoded), "bytes": encoded.len() },
+        "reference": { "sha256": sha256(&region), "bytes": region.len() },
+        "scene_identical": true,
+    }))
+}
+/// Create `path` exclusively with `bytes`.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| e.to_string())
 }
 fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
     if export.is_some()
@@ -894,19 +981,32 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         if digests.iter().any(|other| *other != digest) {
             return Err("decoded output changed between samples".into());
         }
-        let headline_verified = access != Access::Decode;
-        if headline_verified && sha256(&decode(&input, c)?) != digest {
-            return Err(format!(
-                "{} output differs from headline decode",
-                access.name()
-            ));
-        }
-        Some(serde_json::json!({
+        let mut record = serde_json::json!({
             "access": access.name(),
             "sha256": digest,
             "verified_outputs": digests.len(),
-            "headline_verified": headline_verified,
-        }))
+            "headline_verified": access != Access::Decode,
+        });
+        if access != Access::Decode {
+            match decode(&input, c) {
+                Ok(headline) if sha256(&headline) == digest => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "{} output differs from headline decode",
+                        access.name()
+                    ));
+                }
+                // A source-backed walk can serve a stream that this codec's
+                // partial decode refuses. `record` has already required every
+                // lossless output to equal the reference exactly.
+                Err(refusal) if access.outserves_headline(c.output.lossless, &refusal) => {
+                    record["headline_verified"] = serde_json::json!(false);
+                    record["headline_refusal"] = serde_json::json!(refusal);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Some(record)
     } else {
         None
     };
@@ -916,7 +1016,9 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         } else {
             input
         };
-        if let Some(record) = &decode_output {
+        if let Some(record) = &decode_output
+            && record.get("headline_refusal").is_none()
+        {
             let digest = record["sha256"].as_str().ok_or("missing decode digest")?;
             let observed = routes(&stream, c, access, window, digest)?;
             result.diagnostics.extend(observed);
@@ -1073,7 +1175,50 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+    } else if args.first().is_some_and(|arg| arg == "--export-generated") {
+        let result = (|| -> Result<()> {
+            if args.len() != 4 {
+                return Err(
+                    "usage: worker --export-generated CASE NEW_CODESTREAM NEW_REFERENCE".into(),
+                );
+            }
+            let case = serde_json::from_slice(&std::fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let summary = export_generated(
+                &case,
+                std::path::Path::new(&args[2]),
+                std::path::Path::new(&args[3]),
+            )?;
+            println!("{summary}");
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     } else {
         main_worker(|request| run(request, None));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lossless_source_walk_outserves_a_refused_headline() {
+        let refused = "unsupported: spatial multi-tile decode";
+        for (access, expected) in [
+            (Access::Decode, false),
+            (Access::DecodeInto, false),
+            (Access::DecodeIntoPlanar, false),
+            (Access::WorkspaceWindowSequence, false),
+            (Access::IndexedWindowWalk, true),
+            (Access::SourceWindowWalk, true),
+        ] {
+            assert_eq!(access.outserves_headline(true, refused), expected);
+            assert!(!access.outserves_headline(false, refused));
+            assert!(!access.outserves_headline(true, "invalid codestream"));
+        }
     }
 }

@@ -1,3 +1,4 @@
+pub mod generated;
 pub mod msi;
 use emuella_benchmark::{contract::*, metrics};
 use sha2::{Digest, Sha256};

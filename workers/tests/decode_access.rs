@@ -1,6 +1,7 @@
 //! Declared decode accesses on authored inputs, each checked against the
 //! headline decode and between accesses through the reported output digest.
 use emuella_benchmark::contract::*;
+use emuella_benchmark_workers::generated;
 use emuella_j2k as codec;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -571,12 +572,20 @@ fn a_malformed_layer_limit_fails_the_batch() {
 /// Run `--export-reference` on `case`, writing `path`; the parsed summary on
 /// success, or the error text on refusal.
 fn export(dir: &Path, case: &Case, path: &Path) -> std::result::Result<serde_json::Value, String> {
+    export_mode("--export-reference", dir, case, &[path])
+}
+fn export_mode(
+    mode: &str,
+    dir: &Path,
+    case: &Case,
+    paths: &[&Path],
+) -> std::result::Result<serde_json::Value, String> {
     let request = dir.join("export-case.json");
     fs::write(&request, serde_json::to_vec(case).unwrap()).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_emuella-worker"))
-        .arg("--export-reference")
+        .arg(mode)
         .arg(&request)
-        .arg(path)
+        .args(paths)
         .output()
         .unwrap();
     fs::remove_file(&request).unwrap();
@@ -693,6 +702,153 @@ fn reference_export_refuses_other_cases_and_existing_paths() {
         let path = temp.path().join("refused.raw");
         assert!(export(temp.path(), &c, &path).is_err(), "{name}");
         assert!(!path.exists(), "{name}");
+    }
+}
+
+/// A generation case over a 2x2-cell image, with a region that spans all four
+/// cells. The declared input identity is unused until the stream exists.
+fn generation(layout: &str) -> Case {
+    let image = ImageSpec {
+        width: 1300,
+        height: 1100,
+        components: 1,
+        precision: 16,
+        signed: false,
+    };
+    Case {
+        id: "generated".into(),
+        input: Asset {
+            path: "ungenerated.j2k".into(),
+            sha256: "0".repeat(64),
+            provenance: BTreeMap::from([
+                ("recipe".into(), generated::RECIPE.into()),
+                ("layout".into(), layout.into()),
+            ]),
+        },
+        reference: None,
+        operation: Operation::Decode,
+        settings: BTreeMap::from([("coding".into(), json!("classic"))]),
+        threads: 1,
+        output: OutputSemantics {
+            colour: "native".into(),
+            layout: "interleaved".into(),
+            container: "j2k".into(),
+            lossless: true,
+            reduction: 0,
+            region: Some(Region {
+                x: 768,
+                y: 768,
+                width: 532,
+                height: 332,
+            }),
+            image: ImageSpec {
+                width: 532,
+                height: 332,
+                ..image.clone()
+            },
+            minimum_psnr_db: None,
+        },
+        image,
+    }
+}
+
+#[test]
+fn generated_inputs_decode_to_their_scene_through_every_windowed_access() {
+    for layout in ["tiles-1024", "precincts-1024"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut c = generation(layout);
+        let (stream, reference) = (temp.path().join("g.j2k"), temp.path().join("g.raw"));
+        let generate = |stream: &Path, reference: &Path| {
+            export_mode(
+                "--export-generated",
+                temp.path(),
+                &generation(layout),
+                &[stream, reference],
+            )
+        };
+        let summary = generate(&stream, &reference).unwrap();
+        let (encoded, region) = (fs::read(&stream).unwrap(), fs::read(&reference).unwrap());
+        assert_eq!(region, generated::samples(768, 768, 532, 332), "{layout}");
+        for (key, bytes) in [("stream", &encoded), ("reference", &region)] {
+            assert_eq!(
+                summary[key],
+                json!({"sha256": sha256(bytes), "bytes": bytes.len()}),
+                "{layout} {key}"
+            );
+        }
+        assert_eq!(summary["scene_identical"], json!(true), "{layout}");
+        // An independent whole-image decode agrees with the scene.
+        let options =
+            codec::DecodeOptions::default().with_target_layout(codec::ComponentLayout::Interleaved);
+        let codec::ImageData::Interleaved(whole) = codec::decode(&encoded, &options).unwrap().data
+        else {
+            panic!("interleaved decode expected");
+        };
+        assert_eq!(whole, generated::samples(0, 0, 1300, 1100), "{layout}");
+        // The files are never overwritten, and generation is repeatable.
+        assert!(generate(&stream, &temp.path().join("new.raw")).is_err());
+        let (again, again_region) = (temp.path().join("a.j2k"), temp.path().join("a.raw"));
+        assert_eq!(generate(&again, &again_region).unwrap(), summary);
+
+        c.input.path = stream;
+        c.input.sha256 = sha256(&encoded);
+        c.reference = Some(Asset {
+            path: reference,
+            sha256: sha256(&region),
+            provenance: BTreeMap::new(),
+        });
+        for access in [
+            "indexed_window_walk",
+            "source_window_walk",
+            "workspace_window_sequence",
+        ] {
+            let response = invoke(temp.path(), with_access(c.clone(), access, Some(256)));
+            assert!(response.correctness.as_ref().unwrap().exact, "{layout}");
+            assert_eq!(output(&response, access), sha256(&region), "{layout}");
+        }
+    }
+}
+
+#[test]
+fn generation_refuses_other_cases_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = generation("tiles-1024");
+    let mut whole = base.clone();
+    whole.output.region = None;
+    whole.output.image = whole.image.clone();
+    let mut declared = base.clone();
+    declared.reference = Some(declared.input.clone());
+    let mut recipe = base.clone();
+    recipe
+        .input
+        .provenance
+        .insert("recipe".into(), "another".into());
+    let mut ht = base.clone();
+    ht.settings.insert("coding".into(), json!("ht"));
+    let mut rgb = base.clone();
+    rgb.image.components = 3;
+    rgb.output.image.components = 3;
+    for (name, c) in [
+        ("whole image", whole),
+        ("declared reference", declared),
+        ("another recipe", recipe),
+        ("unknown layout", generation("strips")),
+        ("ht", ht),
+        ("three components", rgb),
+        (
+            "windowed access",
+            with_access(base, "source_window_walk", Some(256)),
+        ),
+    ] {
+        let (stream, reference) = (temp.path().join("r.j2k"), temp.path().join("r.raw"));
+        let refused = export_mode(
+            "--export-generated",
+            temp.path(),
+            &c,
+            &[&stream, &reference],
+        );
+        assert!(refused.is_err(), "{name}");
+        assert!(!stream.exists() && !reference.exists(), "{name}");
     }
 }
 fn sha256(bytes: &[u8]) -> String {
