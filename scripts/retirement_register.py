@@ -22,6 +22,12 @@ the store's existing rights review, never published or redistributed). An
 Emuella worker built from codec `main` writes each from the general Part 1
 path alone; the command records their lineage beside them and changes no
 existing store file.
+
+`generate` writes the register's project-authored inputs, whose component is
+over the general Part 1 path's 64 Mi samples, and their region references as
+one new child of the artefacts root (settled decision 22: generated without
+external input, local, never published). It needs a worker built at codec
+`a143253`, the last revision that serves such a component.
 """
 import argparse
 import hashlib
@@ -48,6 +54,9 @@ NOTICE_SHA256 = "f627ad059128fa5246a21e25759c1d33e35c4bb6287d636c4b970f7df57e7eb
 ATTRIBUTION = ("J. Shermeyer, T. Hossler, A. Van Etten, D. Hogan, R. Lewis and D. Kim; "
                "In-Q-Tel - CosmiQ Works and AI.Reverie; RarePlanes Dataset, June 2020")
 LINEAGE_SCHEMA = "emuella-derivative-reference-lineage/v1"
+# The one new child of the artefacts root that holds the project-authored inputs.
+GENERATED = "engine-route-p4-above-cap-v1"
+GENERATED_SCHEMA = "emuella-generated-input-lineage/v1"
 
 
 def sha256_file(path):
@@ -156,6 +165,33 @@ def crop(raw, image, region):
                     for y in range(region["y"], region["y"] + region["height"]))
 
 
+def codec_build(build):
+    """The worker and lineage identity of a `build-workers.py` output directory."""
+    provenance = Path(build) / "build-provenance.json"
+    worker = Path(build) / "emuella-worker"
+    built = json.loads(provenance.read_text())
+    if not worker.is_file() or built.get("emuella_tree") is None:
+        raise ValueError("generation needs a worker built from a codec checkout "
+                         "(build-workers.py --emuella-source)")
+    return worker, dict(emuella_revision=built["emuella_revision"],
+                        emuella_tree=built["emuella_tree"], profile=built["profile"],
+                        features=built["features"], worker_sha256=sha256_file(worker),
+                        build_provenance_sha256=sha256_file(provenance),
+                        worker_source_sha256=built["source_sha256"])
+
+
+def export(worker, mode, case, *paths):
+    """The worker's summary of one export of `case` to new `paths`."""
+    with tempfile.TemporaryDirectory() as scratch:
+        case_path = Path(scratch) / "case.json"
+        case_path.write_text(json.dumps(case))
+        result = subprocess.run([str(worker), mode, str(case_path), *map(str, paths)],
+                                capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"{mode} failed for {case['id']}: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
 def references(testdata, build, path=P4):
     """Generate the register's derivative references into their new child.
 
@@ -168,62 +204,49 @@ def references(testdata, build, path=P4):
     lineage is written, so the evidence stays beside the references.
     """
     protocol = load_frozen(path)
-    testdata, build = Path(testdata), Path(build)
+    testdata = Path(testdata)
     requests = derived(protocol)
     if not requests:
         raise ValueError("the register declares no derivative reference")
     notice = testdata / NOTICE
     if sha256_file(notice) != NOTICE_SHA256:
         raise ValueError(f"the store's licence notice differs from {NOTICE_SHA256}")
-    provenance = build / "build-provenance.json"
-    worker = build / "emuella-worker"
-    built = json.loads(provenance.read_text())
-    if not worker.is_file() or built.get("emuella_tree") is None:
-        raise ValueError("references need a worker built from a codec checkout "
-                         "(build-workers.py --emuella-source)")
+    worker, generator = codec_build(build)
     child = testdata / DERIVED
     child.mkdir()
     records, failures = [], []
-    with tempfile.TemporaryDirectory() as scratch:
-        for store_path, case in requests.items():
-            case = json.loads(json.dumps(case))
-            case.update(id=Path(store_path).stem, threads=1, reference=None)
-            case["input"]["path"] = str(testdata / case["input"]["provenance"]["store_path"])
-            case_path = Path(scratch) / "case.json"
-            case_path.write_text(json.dumps(case))
-            located = testdata / store_path
-            result = subprocess.run([str(worker), "--export-reference", str(case_path),
-                                     str(located)], capture_output=True, text=True)
-            if result.returncode:
-                raise RuntimeError(f"reference export failed for {store_path}: "
-                                   f"{result.stderr.strip()}")
-            summary = json.loads(result.stdout)
-            if sha256_file(located) != summary["sha256"]:
-                raise RuntimeError(f"written reference differs from its export: {store_path}")
-            region = case["output"]["region"]
-            whole = whole_image_reference(protocol, case)
-            source_crop = None
-            if region is not None and case["output"]["reduction"] == 0 and whole is not None:
-                approved = (testdata / whole["provenance"]["store_path"]).read_bytes()
-                if fixed_pair.sha256(approved) != whole["sha256"]:
-                    raise ValueError(f"store file differs from its frozen identity: "
-                                     f"{whole['provenance']['store_path']}")
-                source_crop = dict(
-                    store_path=whole["provenance"]["store_path"], sha256=whole["sha256"],
-                    identical=fixed_pair.sha256(crop(approved, case["image"], region))
-                    == summary["sha256"])
-            records.append(dict(
-                store_path=store_path, sha256=summary["sha256"], bytes=summary["bytes"],
-                input=dict(store_path=case["input"]["provenance"]["store_path"],
-                           sha256=case["input"]["sha256"]),
-                region=region, reduction=case["output"]["reduction"],
-                image=case["output"]["image"], general_path=summary["general_path"],
-                routed_route=summary["routed_route"],
-                routed_identical=summary["routed_identical"], source_crop=source_crop))
-            if not summary["routed_identical"]:
-                failures.append(f"routed decode_partial differs from {store_path}")
-            if source_crop is not None and not source_crop["identical"]:
-                failures.append(f"approved whole-image crop differs from {store_path}")
+    for store_path, case in requests.items():
+        case = json.loads(json.dumps(case))
+        case.update(id=Path(store_path).stem, threads=1, reference=None)
+        case["input"]["path"] = str(testdata / case["input"]["provenance"]["store_path"])
+        located = testdata / store_path
+        summary = export(worker, "--export-reference", case, located)
+        if sha256_file(located) != summary["sha256"]:
+            raise RuntimeError(f"written reference differs from its export: {store_path}")
+        region = case["output"]["region"]
+        whole = whole_image_reference(protocol, case)
+        source_crop = None
+        if region is not None and case["output"]["reduction"] == 0 and whole is not None:
+            approved = (testdata / whole["provenance"]["store_path"]).read_bytes()
+            if fixed_pair.sha256(approved) != whole["sha256"]:
+                raise ValueError(f"store file differs from its frozen identity: "
+                                 f"{whole['provenance']['store_path']}")
+            source_crop = dict(
+                store_path=whole["provenance"]["store_path"], sha256=whole["sha256"],
+                identical=fixed_pair.sha256(crop(approved, case["image"], region))
+                == summary["sha256"])
+        records.append(dict(
+            store_path=store_path, sha256=summary["sha256"], bytes=summary["bytes"],
+            input=dict(store_path=case["input"]["provenance"]["store_path"],
+                       sha256=case["input"]["sha256"]),
+            region=region, reduction=case["output"]["reduction"],
+            image=case["output"]["image"], general_path=summary["general_path"],
+            routed_route=summary["routed_route"],
+            routed_identical=summary["routed_identical"], source_crop=source_crop))
+        if not summary["routed_identical"]:
+            failures.append(f"routed decode_partial differs from {store_path}")
+        if source_crop is not None and not source_crop["identical"]:
+            failures.append(f"approved whole-image crop differs from {store_path}")
     shutil.copyfile(notice, child / "LICENSE.txt")
     if sha256_file(child / "LICENSE.txt") != NOTICE_SHA256:
         raise RuntimeError("copied licence notice differs from the store's")
@@ -239,12 +262,70 @@ def references(testdata, build, path=P4):
         notice_sha256=NOTICE_SHA256, authority="engine-route consolidation plan, "
         "settled decision 17: local derivatives under rareplanes-expanded-v1, never published",
         register=protocol["name"],
-        generator=dict(emuella_revision=built["emuella_revision"],
-                       emuella_tree=built["emuella_tree"], profile=built["profile"],
-                       features=built["features"], worker_sha256=sha256_file(worker),
-                       build_provenance_sha256=sha256_file(provenance),
-                       worker_source_sha256=built["source_sha256"]),
+        generator=generator,
         references=records))
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    return records
+
+
+def generated(protocol):
+    """Each project-authored input path with its one generation case, in order.
+
+    The case is the headline `decode` of the endpoints' shared region, with the
+    reference that the endpoints compare against.
+    """
+    cases = {}
+    for endpoint in protocol["endpoints"]:
+        store_path = endpoint["input"].get("provenance", {}).get("store_path", "")
+        if not store_path.startswith(GENERATED + "/"):
+            continue
+        case = request(endpoint)
+        case["settings"] = dict(coding=case["settings"]["coding"])
+        if cases.setdefault(store_path, case) != case:
+            raise ValueError(f"endpoints sharing {store_path} request different outputs")
+    return cases
+
+
+def generate(testdata, build, path=P4):
+    """Generate the register's project-authored inputs and region references.
+
+    `build` is a `build-workers.py` output directory for codec `a143253`. The
+    child must not exist. The worker refuses to write a stream that does not
+    decode to its scene. The lineage records the build and recipe identities;
+    a digest that differs from the frozen register raises after the lineage is
+    written, so the evidence stays beside the files.
+    """
+    protocol = load_frozen(path)
+    testdata = Path(testdata)
+    cases = generated(protocol)
+    if not cases:
+        raise ValueError("the register declares no project-authored input")
+    worker, generator = codec_build(build)
+    child = testdata / GENERATED
+    child.mkdir()
+    records, failures = [], []
+    for store_path, case in cases.items():
+        frozen = dict(stream=case["input"], reference=case["reference"])
+        files = {key: asset["provenance"]["store_path"] for key, asset in frozen.items()}
+        case = dict(case, id=Path(store_path).stem, threads=1, reference=None)
+        summary = export(worker, "--export-generated", case,
+                         *(testdata / name for name in files.values()))
+        for key, name in files.items():
+            if sha256_file(testdata / name) != summary[key]["sha256"]:
+                raise RuntimeError(f"written file differs from its export: {name}")
+            if summary[key]["sha256"] != frozen[key]["sha256"]:
+                failures.append(f"generated file differs from its frozen identity: {name}")
+        records.append(dict(
+            {key: dict(summary[key], store_path=name) for key, name in files.items()},
+            recipe=case["input"]["provenance"]["recipe"],
+            layout=case["input"]["provenance"]["layout"], image=case["image"],
+            region=case["output"]["region"], scene_identical=summary["scene_identical"]))
+    fixed_pair.write_new(child / "lineage.json", dict(
+        schema=GENERATED_SCHEMA, origin="project-authored by emuella-benchmark "
+        "workers/src/generated.rs, with no external input",
+        authority="engine-route consolidation plan, settled decision 22: local, never published",
+        register=protocol["name"], generator=generator, inputs=records))
     if failures:
         raise RuntimeError("; ".join(failures))
     return records
@@ -262,17 +343,24 @@ def main():
     bind.add_argument("output", type=Path)
     check = commands.add_parser("verify", help="check a retained fixed-pair output")
     check.add_argument("output", type=Path)
-    generate = commands.add_parser("references", help="generate the derivative references")
-    generate.add_argument("--testdata", type=Path, required=True,
-                          help="the testdata artefacts root holding the approved stores")
-    generate.add_argument("--build", type=Path, required=True,
-                          help="a build-workers.py output directory for codec main")
+    for name, summary, codec in (
+            ("references", "generate the derivative references", "main"),
+            ("generate", "generate the project-authored inputs", "a143253")):
+        writer = commands.add_parser(name, help=summary)
+        writer.add_argument("--testdata", type=Path, required=True,
+                            help="the testdata artefacts root holding the approved stores")
+        writer.add_argument("--build", type=Path, required=True,
+                            help=f"a build-workers.py output directory for codec {codec}")
     args = parser.parse_args()
     if args.command == "references":
         for record in references(args.testdata, args.build, args.register):
             print(json.dumps({key: record[key] for key in (
                 "store_path", "sha256", "bytes", "routed_route", "routed_identical")}
                 | dict(source_crop=record["source_crop"] and record["source_crop"]["identical"])))
+    elif args.command == "generate":
+        for record in generate(args.testdata, args.build, args.register):
+            print(json.dumps({key: record[key] for key in (
+                "stream", "reference", "layout", "scene_identical")}))
     elif args.command == "declare":
         protocol = declare(args.testdata, args.register)
         fixed_pair.write_new(args.output, protocol)

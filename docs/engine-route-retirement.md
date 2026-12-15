@@ -10,13 +10,18 @@ carries no measurement and retires no route.
 [`docs/evidence/engine-route-p4-retirement-register.json`](evidence/engine-route-p4-retirement-register.json)
 is the frozen declaration (`emuella-fixed-pair-protocol/v1`). Its SHA-256 as
 committed is
-`dcab88719a36a957b14068603169f49b7e2a4dde08bc9de0168b62c343bf4e42`. Any change
+`e22ddbf5a0ed228cb92773ded551ecef6767a6897bc70a423cb61eea8e44e46a`. Any change
 to it is a new register and needs a new declaration before observation. It
-supersedes the first register,
-`5f947dd6a2303152154f74ebbc9c342d8d5b1923fa906242620839876f9c2d2d`, which had
-eight endpoints and was never observed.
+supersedes two earlier registers:
 
-Every endpoint runs at 1 and 8 workers, for twelve endpoints:
+- `dcab88719a36a957b14068603169f49b7e2a4dde08bc9de0168b62c343bf4e42` had the
+  first twelve endpoints below and a 14-second batch timeout. No endpoint read
+  a component over 64 Mi samples, so it could not show what a retirement does
+  to one. This register keeps its endpoints unchanged and adds six.
+- `5f947dd6a2303152154f74ebbc9c342d8d5b1923fa906242620839876f9c2d2d` had eight
+  endpoints and was never observed.
+
+Every endpoint runs at 1 and 8 workers, for eighteen endpoints:
 
 | Endpoint | Route | Input | Access |
 | --- | --- | --- | --- |
@@ -26,13 +31,16 @@ Every endpoint runs at 1 and 8 workers, for twelve endpoints:
 | `mansfield-rgb8-decode-into-planar-t{1,8}` | R12 | Mansfield RGB8, style 0 | `decode_into_planar` |
 | `mansfield-rgb8-region-2048-t{1,8}` | R20, region | Mansfield RGB8, style 0 | `decode` of region (1401, 352), 2048×2048 |
 | `mansfield-pan16-reduced-1-t{1,8}` | R20, reduced | Mansfield PAN16, style 0 | `decode` at reduction 1, 2426×1376 |
+| `generated-tiles-indexed-walk-256-t{1,8}` | R23, indexed | Generated scene, tiles | `indexed_window_walk` 256 of a region |
+| `generated-tiles-source-walk-256-t{1,8}` | R23, non-indexed | Generated scene, tiles | `source_window_walk` 256 of a region |
+| `generated-precincts-window-sequence-256-t{1,8}` | R20 | Generated scene, precincts | `workspace_window_sequence` 256 of a region |
 
-The inputs are the `rareplanes-expanded-v1` classic development streams for
+The Mansfield inputs are the `rareplanes-expanded-v1` classic development streams for
 Mansfield `94_104001000B823500` (RGB16 1213×688 and RGB8 4851×2752, three
 unsigned components; PAN16 4851×2752, one unsigned 16-bit component), with
 lossless references from its `prepared-final` products or, for a partial
-request, from the derivative child below. Each is named by its store path relative to the testdata artefacts
-root and by SHA-256:
+request, from the derivative child below. Each is named by its store path
+relative to the testdata artefacts root and by SHA-256:
 
 | Store path | SHA-256 |
 | --- | --- |
@@ -88,6 +96,58 @@ asks for whole components in planar storage, the request shape that
 batch confirms that route with a non-zero
 `decode_into_workspace_retained_bytes` ([workers](workers.md#emuella-decode-accesses)).
 
+## Components over the general path's cap
+
+The general Part 1 path admits at most 64 Mi (67,108,864) samples in one
+component. The prepared family served windows of larger components, so
+retiring it can refuse a request that it used to answer, and the Mansfield
+streams are too small to show that. The `generated-` endpoints therefore read
+a project-authored image of 8500×8300 samples, 70,550,000 in its one unsigned
+16-bit component. Each endpoint reads the region at (6656, 6400), 1844×1900,
+which reaches the image's far corner, as 64 windows of at most 256×256.
+
+| Store path | Bytes | SHA-256 |
+| --- | --- | --- |
+| `engine-route-p4-above-cap-v1/scene-u16-8500x8300-tiles-1024.j2k` | 33,882,359 | `5834e922cbc0156cc68c26d2010c33fa7daa7dcdbd2c56af7952984c51055b3a` |
+| `engine-route-p4-above-cap-v1/scene-u16-8500x8300-precincts-1024.j2k` | 40,259,098 | `7afd6bc3e678da01930ef174e54a4bd3d43bd5c2ac2e727d58b0e95ec3b23cdf` |
+| `…-region-6656-6400-1844x1900.raw`, one beside each stream | 7,007,200 | `8c4796acedb6969909f32f40400c647e2a6177b309d78dc8c129fdaed4e8f66b` |
+
+`retirement_register.py generate` makes all four files from committed code and
+no external input, as one new child of the testdata artefacts root, under the
+programme's settled decision 22. They stay local and are never published. The
+recipe `emuella-generated-scene-u16-v1` is
+[`workers/src/generated.rs`](../workers/src/generated.rs): each sample is an
+integer function of its position, with three octaves of smooth relief,
+sharp-edged structures and three bits of texture, within 11 bits. The codec's
+writer admits at most 16 Mi samples, so the recipe encodes the image as
+1024×1024 cells and joins their packets under one main header. Two properties
+of the scene make that possible: a contrast target in every cell gives all
+cells the same quantisation header, and a blank 16-sample gutter along each
+cell's edges keeps its coefficients independent of its neighbours.
+
+The two layouts hold the same image. Both use lossless classic coding and one
+quality layer:
+
+- `tiles-1024` has 81 tiles and two decomposition levels.
+- `precincts-1024` has one tile whose precincts are the cells, in PCRL order,
+  and one decomposition level.
+
+No one layout can serve all three accesses. At codec
+`a143253adea3cbac5701ebf19d5095ad355ee4c2`, the last revision with the retired
+routes, `decode_partial` refuses a window of the tiled stream, so
+`workspace_window_sequence` has no baseline there; only the source-backed
+walks serve it. `decode_partial` does serve windows of the one-tile stream
+through `part1-selective` (R20), which admits explicit precincts only up to
+one decomposition level.
+
+The reference is the region as that revision's
+`prepare_part1_decode_from_source` decodes it. The worker writes it only after
+that decode of the whole image, one row of cells at a time, and of the region
+equals the scene ([workers](workers.md#generated-inputs)), so the reference
+does not rest on the route alone. Because the headline `decode` refuses the
+tiled stream, batches of the two walks record `headline_verified: false` with
+the refusal. Their outputs are still compared exactly with the reference.
+
 ## Acceptance
 
 Acceptance is decision 0007's, unchanged: 20 fresh-process AB/BA pairs per
@@ -134,16 +194,13 @@ a failed attempt; `blocked` is never an attempt.
 
 ## Admission and session caps
 
-The declaration sets a 14-second batch timeout and the two-hour observation
-window. With the runner's harness margins, 100 ms for each of the 480
-processes and 60 s for the session, the worst case is 6,828 seconds, so the
-runner admits it; the first register's 20-second timeout would not admit
-twelve endpoints. A local smoke ran the register's twelve endpoints on
-project-authored stand-ins at the same geometry, with stand-in derivative
-references from the same command: all 480 processes completed exactly in 936
-seconds, and the slowest timed sample took 3.6 seconds. Real streams may be
-slower, so the 14-second timeout is unconfirmed until a confirmation's first
-session. The runner stops the harness at the window's end, on SIGTERM
+The declaration sets a 9-second batch timeout and the two-hour observation
+window. With the runner's harness margins, 100 ms for each of the 720
+processes and 60 s for the session, the worst case is 6,612 seconds, so the
+runner admits it; the twelve-endpoint register's 14-second timeout would not
+admit eighteen endpoints. In the confirmation that register governed, the
+slowest batch took 3.9 seconds. The slowest batch of the six new endpoints
+took 2.3 seconds in a trial at codec `a143253`. The runner stops the harness at the window's end, on SIGTERM
 or once the output exceeds the 2 GiB evidence cap, which it measures every
 second during the run.
 
@@ -153,11 +210,15 @@ The acquisition-code review gate in the workspace's measurement delegation
 rules must pass before any corpus execution. Then:
 
 ```sh
+python3 scripts/retirement_register.py generate --testdata ARTEFACTS --build WORKER_BUILD
 python3 scripts/retirement_register.py declare --testdata ARTEFACTS OUT/protocol.json
 python3 scripts/fixed_pair.py run --benchmark HARNESS OUT/protocol.json BASELINE CANDIDATE OUT/run
 python3 scripts/retirement_register.py verify OUT/run
 ```
 
+`generate` is needed once for each artefacts root. `WORKER_BUILD` is a
+`build-workers.py` output for codec `a143253`; the command refuses an existing
+child and fails if a generated file differs from its frozen identity.
 `declare` refuses any store file whose digest differs from the frozen
 identity. `verify` checks that the retained run froze exactly this register.
 Publish only identities, dimensions, error figures, verdicts, routes, times

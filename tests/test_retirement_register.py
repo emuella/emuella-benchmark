@@ -23,6 +23,18 @@ REGION_SHA256 = '11bf4ee7f15f6d9a50628a9116b980c449d0b5b1d39b1bc1c2a4865b14be76b
 REDUCED_SHA256 = '7fa80c5f28bb494100f1bf1c5f9c39a18a087d9f5731254c9233dbed853fd92f'
 
 
+TILES = 'scene-u16-8500x8300-tiles-1024.j2k'
+TILES_SHA256 = '5834e922cbc0156cc68c26d2010c33fa7daa7dcdbd2c56af7952984c51055b3a'
+PRECINCTS = 'scene-u16-8500x8300-precincts-1024.j2k'
+PRECINCTS_SHA256 = '7afd6bc3e678da01930ef174e54a4bd3d43bd5c2ac2e727d58b0e95ec3b23cdf'
+SCENE_REGION_SHA256 = '8c4796acedb6969909f32f40400c647e2a6177b309d78dc8c129fdaed4e8f66b'
+
+
+def image(width, height, components, precision):
+    return dict(width=width, height=height, components=components, precision=precision,
+                signed=False)
+
+
 class FrozenP4Register(unittest.TestCase):
     def setUp(self):
         self.protocol = rr.load_frozen()
@@ -32,8 +44,8 @@ class FrozenP4Register(unittest.TestCase):
         self.assertEqual(protocol['acceptance'], dict(
             policy=fp.RETIREMENT, pairs=20, time_upper_bound=0.05, rss_percent=110))
         self.assertEqual((protocol['timeout_ms'], protocol['max_observation_seconds']),
-                         (14_000, 7200))
-        # (14 s + 0.1 s) x 480 processes + 60 s = 6,828 s, inside the two-hour window.
+                         (9_000, 7200))
+        # (9 s + 0.1 s) x 720 processes + 60 s = 6,612 s, inside the two-hour window.
         self.assertEqual(fp.validate(protocol), 20)
         expected = []
         for stem, stream, access, window in (
@@ -42,7 +54,11 @@ class FrozenP4Register(unittest.TestCase):
                 ('mansfield-rgb16-window-sequence-256', RGB16, 'workspace_window_sequence', 256),
                 ('mansfield-rgb8-decode-into-planar', RGB8, 'decode_into_planar', None),
                 ('mansfield-rgb8-region-2048', RGB8, 'decode', None),
-                ('mansfield-pan16-reduced-1', PAN16, 'decode', None)):
+                ('mansfield-pan16-reduced-1', PAN16, 'decode', None),
+                ('generated-tiles-indexed-walk-256', TILES, 'indexed_window_walk', 256),
+                ('generated-tiles-source-walk-256', TILES, 'source_window_walk', 256),
+                ('generated-precincts-window-sequence-256', PRECINCTS,
+                 'workspace_window_sequence', 256)):
             for threads in (1, 8):
                 expected.append((f'{stem}-t{threads}', stream, access, window, threads))
         self.assertEqual([(e['id'], Path(e['input']['path']).name, e['settings']['access'],
@@ -64,7 +80,7 @@ class FrozenP4Register(unittest.TestCase):
                                            0, dict(rgb8, width=2048, height=2048)),
             'mansfield-pan16-reduced-1': (REDUCED, None, 1, dict(
                 rgb8, components=1, precision=16, width=2426, height=1376))}
-        for endpoint in self.protocol['endpoints']:
+        for endpoint in self.protocol['endpoints'][:12]:
             output = endpoint['output']
             self.assertTrue(output['lossless'])
             self.assertEqual(endpoint['settings']['coding'], 'classic')
@@ -83,6 +99,38 @@ class FrozenP4Register(unittest.TestCase):
             self.assertEqual(endpoint['reference']['path'], f'{rr.DERIVED}/{name}')
         self.assertEqual(list(rr.derived(self.protocol)),
                          [f'{rr.DERIVED}/{REGION}', f'{rr.DERIVED}/{REDUCED}'])
+
+    def test_generated_endpoints_window_a_component_over_the_general_cap(self):
+        layouts = {TILES: ('tiles-1024', TILES_SHA256),
+                   PRECINCTS: ('precincts-1024', PRECINCTS_SHA256)}
+        scene = image(8500, 8300, 1, 16)
+        self.assertGreater(scene['width'] * scene['height'], 64 << 20)
+        for endpoint in self.protocol['endpoints'][12:]:
+            stream, reference = endpoint['input'], endpoint['reference']
+            layout, digest = layouts[Path(stream['path']).name]
+            self.assertEqual(stream, dict(
+                path=f'{rr.GENERATED}/{Path(stream["path"]).name}', sha256=digest,
+                provenance=dict(store_path=stream['path'], layout=layout,
+                                recipe='emuella-generated-scene-u16-v1')))
+            stem = Path(stream['path']).stem
+            path = f'{rr.GENERATED}/{stem}-region-6656-6400-1844x1900.raw'
+            self.assertEqual(reference, dict(path=path, sha256=SCENE_REGION_SHA256,
+                                             provenance=dict(store_path=path)))
+            self.assertEqual((endpoint['image'], endpoint['operation']), (scene, 'decode'))
+            self.assertEqual(endpoint['output'], dict(
+                colour='native', container='j2k', layout='interleaved', lossless=True,
+                minimum_psnr_db=None, reduction=0, image=dict(scene, width=1844, height=1900),
+                region=dict(x=6656, y=6400, width=1844, height=1900)))
+        self.assertEqual(list(rr.generated(self.protocol)),
+                         [f'{rr.GENERATED}/{TILES}', f'{rr.GENERATED}/{PRECINCTS}'])
+
+    def test_the_recipe_and_documentation_match_the_register(self):
+        source = (rr.ROOT / 'workers/src/generated.rs').read_text()
+        self.assertIn('RECIPE: &str = "emuella-generated-scene-u16-v1"', source)
+        document = (rr.ROOT / 'docs/engine-route-retirement.md').read_text()
+        self.assertIn(f'`{rr.sha256_file(rr.P4)}`', document)
+        for asset in rr.assets(self.protocol):
+            self.assertIn(f'`{asset["sha256"]}`', document, asset['path'])
 
     def test_committed_register_refuses_machine_paths(self):
         for path in ('/data/rareplanes-expanded-v1/x.j2k', '../x.j2k', 'elsewhere.j2k'):
@@ -131,11 +179,6 @@ P5_IDENTITIES = {
     f'{FINAL}{TOK}/RGB8.raw':
         'b9e235b021ae5780242804fa52df39522dda9560836f31407a178bf5145b248c',
     f'{rr.DERIVED}/{REGION}': REGION_SHA256}
-
-
-def image(width, height, components, precision):
-    return dict(width=width, height=height, components=components, precision=precision,
-                signed=False)
 
 
 class FrozenP5Register(unittest.TestCase):
@@ -427,6 +470,114 @@ class DerivedReferences(unittest.TestCase):
         planar['reference'] = copy.deepcopy(region['reference'])
         with self.assertRaisesRegex(ValueError, 'whole-image endpoint'):
             rr.derived(whole)
+
+
+# Stands in for `emuella-worker --export-generated`: writes a stream and a
+# region that name the case, or fails for the layout named by FAKE_REFUSAL.
+FAKE_GENERATOR = """#!/usr/bin/env python3
+import hashlib, json, os, sys
+assert sys.argv[1] == '--export-generated'
+case = json.load(open(sys.argv[2]))
+assert case['reference'] is None and case['threads'] == 1
+assert case['settings'] == {'coding': 'classic'}
+layout = case['input']['provenance']['layout']
+if layout == os.environ.get('FAKE_REFUSAL'):
+    sys.exit('the generated stream does not decode to its scene')
+summary = dict(scene_identical=True)
+for key, path in zip(('stream', 'reference'), sys.argv[3:], strict=True):
+    data = f'{key} {layout}'.encode()
+    with open(path, 'xb') as handle:
+        handle.write(data)
+    summary[key] = dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+print(json.dumps(summary))
+"""
+
+
+class GeneratedInputs(unittest.TestCase):
+    """`generate` with a stand-in worker and a register frozen to its output."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.testdata = self.root / 'artefacts'
+        self.testdata.mkdir()
+        protocol = rr.load_frozen()
+        for endpoint in protocol['endpoints'][12:]:
+            layout = endpoint['input']['provenance']['layout']
+            for key, asset in (('stream', endpoint['input']),
+                               ('reference', endpoint['reference'])):
+                asset['sha256'] = hashlib.sha256(f'{key} {layout}'.encode()).hexdigest()
+        self.frozen = self.root / 'frozen.json'
+        self.freeze(protocol)
+        self.build = self.root / 'build'
+        self.build.mkdir()
+        worker = self.build / 'emuella-worker'
+        worker.write_text(FAKE_GENERATOR)
+        worker.chmod(0o755)
+        self.provenance(emuella_tree='b' * 40)
+
+    def freeze(self, protocol):
+        self.protocol = protocol
+        self.frozen.write_text(json.dumps(protocol))
+
+    def provenance(self, emuella_tree):
+        (self.build / 'build-provenance.json').write_text(json.dumps(dict(
+            emuella_revision='a' * 40, emuella_tree=emuella_tree, profile='release',
+            features=['parallel'], source_sha256={'workers/src/generated.rs': 'c' * 64})))
+
+    def lineage(self):
+        return json.loads((self.testdata / rr.GENERATED / 'lineage.json').read_text())
+
+    def test_generate_fills_one_new_child_with_the_frozen_files(self):
+        records = rr.generate(self.testdata, self.build, self.frozen)
+        self.assertEqual([p.name for p in self.testdata.iterdir()], [rr.GENERATED])
+        paths = {asset['path']: asset['sha256'] for endpoint in self.protocol['endpoints'][12:]
+                 for asset in (endpoint['input'], endpoint['reference'])}
+        self.assertEqual(len(paths), 4)
+        for path, digest in paths.items():
+            self.assertEqual(rr.sha256_file(self.testdata / path), digest)
+        child = self.testdata / rr.GENERATED
+        self.assertEqual({p.name for p in child.iterdir()},
+                         {Path(path).name for path in paths} | {'lineage.json'})
+        lineage = self.lineage()
+        self.assertEqual(lineage['inputs'], records)
+        self.assertEqual([r['layout'] for r in records], ['tiles-1024', 'precincts-1024'])
+        self.assertTrue(all(r['scene_identical'] for r in records))
+        self.assertEqual(records[0]['region'], dict(x=6656, y=6400, width=1844, height=1900))
+        self.assertEqual(lineage['generator']['emuella_revision'], 'a' * 40)
+        with self.assertRaises(FileExistsError):
+            rr.generate(self.testdata, self.build, self.frozen)
+
+    def test_a_file_that_is_not_the_frozen_one_fails_after_recording_it(self):
+        changed = copy.deepcopy(self.protocol)
+        for endpoint in changed['endpoints'][12:]:
+            if endpoint['input']['provenance']['layout'] == 'precincts-1024':
+                endpoint['input']['sha256'] = '0' * 64
+        self.freeze(changed)
+        with self.assertRaisesRegex(RuntimeError, f'^[^;]*frozen identity: .*{PRECINCTS}$'):
+            rr.generate(self.testdata, self.build, self.frozen)
+        self.assertEqual(len(self.lineage()['inputs']), 2)
+
+    def test_a_refused_export_or_codec_free_build_leaves_no_lineage(self):
+        self.provenance(emuella_tree=None)
+        with self.assertRaisesRegex(ValueError, 'codec checkout'):
+            rr.generate(self.testdata, self.build, self.frozen)
+        self.assertEqual(list(self.testdata.iterdir()), [])
+        self.provenance(emuella_tree='b' * 40)
+        os.environ['FAKE_REFUSAL'] = 'precincts-1024'
+        self.addCleanup(os.environ.pop, 'FAKE_REFUSAL', None)
+        with self.assertRaisesRegex(RuntimeError, 'does not decode to its scene'):
+            rr.generate(self.testdata, self.build, self.frozen)
+        self.assertFalse((self.testdata / rr.GENERATED / 'lineage.json').exists())
+
+    def test_only_a_register_with_generated_inputs_is_generated(self):
+        with self.assertRaisesRegex(ValueError, 'no project-authored input'):
+            rr.generate(self.testdata, self.build, rr.P5)
+        changed = copy.deepcopy(self.protocol)
+        changed['endpoints'][12]['output']['region']['x'] = 6400
+        with self.assertRaisesRegex(ValueError, 'request different outputs'):
+            rr.generated(changed)
 
 
 if __name__ == '__main__':

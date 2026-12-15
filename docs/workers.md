@@ -200,8 +200,14 @@ Every successful Emuella decode response records
 number of outputs it covers and `headline_verified`. All warm-up and measured
 outputs of a batch must have the same digest. For any access other than `decode`
 the worker then runs the headline `decode` of the same case once, after the
-samples and outside timing, and fails the batch unless its digest matches. The
-digest is a bit-identity receipt across batches and builds: the
+samples and outside timing, and fails the batch unless its digest matches. One
+case passes without that check: a lossless `indexed_window_walk` or
+`source_window_walk` whose headline `decode` is unsupported, because a
+source-backed walk can serve a stream that the same codec's partial decode
+refuses. The response then records `headline_verified: false` and the reason in
+`headline_refusal`, and a diagnostic request omits the route observations. The
+outputs of that batch have still matched the reference exactly. The digest is a
+bit-identity receipt across batches and builds: the
 [fixed-pair runner](comparisons.md#fixed-pair-protocols) compares it across both
 sides of a pair. It identifies decoded samples that the response never carries.
 
@@ -226,6 +232,25 @@ output is identical. A routed mismatch is reported, not refused, so the
 caller decides; the reference is always the general path's output.
 [`retirement_register.py references`](engine-route-retirement.md) drives this
 entry point for the retirement register; it is not part of a timed batch.
+
+### Generated inputs
+
+`emuella-worker --export-generated CASE NEW_CODESTREAM NEW_REFERENCE` writes a
+project-authored input and the region reference that windowed endpoints compare
+against, for an image that no catalogued product supplies. `CASE` is a JSON
+decode case in the request's case form: lossless, native colour, a `j2k`
+container, `classic` coding and no other setting, one unsigned 16-bit
+component, an output region and no reference. Its input's provenance names the
+`recipe`, which must be the one this worker holds, and the `layout`,
+`tiles-1024` or `precincts-1024`. The worker refuses any other case before it
+writes. It encodes the recipe's scene over the declared geometry, decodes the
+whole image and the region through `prepare_part1_decode_from_source`, and
+requires both to equal the scene. It then creates both files exclusively and
+prints one JSON summary of their SHA-256 and sizes. The case's declared input
+digest is not checked, because the stream does not exist yet; the caller
+compares it with the summary.
+[`retirement_register.py generate`](engine-route-retirement.md) drives this
+entry point; it is not part of a timed batch.
 
 OpenJPH supports exactly one requested thread because this CLI exposes no thread
 budget control. Its worker requires an existing explicitly authorised derivative
