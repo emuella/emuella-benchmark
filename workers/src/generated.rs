@@ -116,8 +116,8 @@ pub enum Layout {
     /// two decomposition levels.
     Tiles,
     /// One tile for the whole image, whose precincts are the cells, with one
-    /// decomposition level: the most for which codecs before `2d528c3` served
-    /// windows of a tile with several precincts.
+    /// decomposition level: the most for which codec `a143253` serves windows
+    /// of a tile with declared precincts.
     Precincts,
 }
 impl Layout {

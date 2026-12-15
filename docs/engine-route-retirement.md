@@ -134,11 +134,19 @@ quality layer:
 
 No one layout can serve all three accesses. At codec
 `a143253adea3cbac5701ebf19d5095ad355ee4c2`, the last revision with the retired
-routes, `decode_partial` refuses a window of the tiled stream, so
-`workspace_window_sequence` has no baseline there; only the source-backed
+routes, `decode_partial` refuses a window of the tiled stream: it serves
+windows of several tiles only for 8-bit images of at most 16 Mi samples. So
+`workspace_window_sequence` has no baseline there, and only the source-backed
 walks serve it. `decode_partial` does serve windows of the one-tile stream
-through `part1-selective` (R20), which admits explicit precincts only up to
+through `part1-selective` (R20), which admits declared precincts only up to
 one decomposition level.
+
+Codec `2d528c3`, the first without the retired routes, refuses both walks of
+the tiled stream at the general path's cap, so it would fail those four
+endpoints. It still serves the window sequence, also under the route name
+`part1-selective`, because R11's region-selected form keeps that part of R20's
+code. Those two endpoints show a regression only once that form changes or
+retires.
 
 The reference is the region as that revision's
 `prepare_part1_decode_from_source` decodes it. The worker writes it only after
