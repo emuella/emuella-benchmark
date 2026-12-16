@@ -15,7 +15,7 @@ apply here unchanged.
 [`docs/evidence/engine-route-p6-retirement-register.json`](evidence/engine-route-p6-retirement-register.json)
 is the frozen declaration (`emuella-fixed-pair-protocol/v1`). Its SHA-256 as
 committed is
-`fc92cf81067d361e3a8d29f04be26e26352593f18fa14ea36ae9b8e5ddf3e521`. Any change
+`dced6bf061f85d58b7dd5da63f479f180bf5ce3a4273637c8840f86ad13354c3`. Any change
 to it is a new register and needs a new declaration before observation.
 
 Every endpoint runs at 1 and 8 workers, for 28 endpoints, each with packed
@@ -36,7 +36,17 @@ interleaved output compared against a raw reference:
 | `mansfield-pan16-lossy-region-640-reduced-1-t{1,8}` | R14, reduced region | Mansfield PAN16 crop, 4 bpp | `decode` of that region at reduction 1, 320×320 |
 | `tok-pan16-lossy-window-sequence-256-t{1,8}` | R14, windowed | Tok PAN16 crop, 4 bpp | `workspace_window_sequence` 256 |
 
-The observed routes are pending the streams.
+The routes are observed ones. Five diagnostic batches of each endpoint on the real
+streams, with a worker built from codec `main`
+`2d528c379924be88c2a639d1968bf96a240a6978`, were all exact, at both worker
+counts:
+
+| Endpoints | Reported `DecodeRoute` |
+| --- | --- |
+| `…-lossless-l{0,1}` | `ht-lossless-native` (R8) |
+| `…-lossy` | `ht-lossy-full` (R7) |
+| `…-region-640`, `…-region-640-reduced-1` | `ht-lossy-partial` (R14) |
+| `…-window-sequence-256` | `ht-lossy-partial` (R14) for the first window, the only one the diagnostic reports |
 
 Each asset is named by its store path relative to the testdata artefacts root
 and by SHA-256. `…/ht/` is `rareplanes-expanded-v1/engine-route-p6-ht-v1/` and
@@ -44,33 +54,35 @@ and by SHA-256. `…/ht/` is `rareplanes-expanded-v1/engine-route-p6-ht-v1/` and
 
 | Store path | SHA-256 |
 | --- | --- |
-| `…/ht/94_104001000B823500-PAN16-ht-lossless-l1.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB8-ht-lossless-l0.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB8-ht-lossless-l1.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB16-ht-lossless-l1.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/105_104001002F92BB00-RGB8-crop-0-0-10240x1581-ht-lossless-l0.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/105_104001002F92BB00-RGB8-crop-0-0-10240x1581-ht-lossless-l1.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB16-ht-lossy-9bpp.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB8-crop-1913-864-1024x1024-ht-lossy-6bpp.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/105_104001002F92BB00-RGB8-crop-4813-278-1024x1024-ht-lossy-6bpp.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/105_104001002F92BB00-PAN16-crop-4813-278-1024x1024-ht-lossy-4bpp.j2k` | `0000000000000000000000000000000000000000000000000000000000000000` |
+| `…/ht/94_104001000B823500-PAN16-ht-lossless-l1.j2k` | `6b755d4a6543fbde83c5167852451848643630aa29a0d4ea42c9d0529b254329` |
+| `…/ht/94_104001000B823500-RGB8-ht-lossless-l0.j2k` | `13a059f3a77f3d710414f79007167e584335173f0795948488b7a45d7bffba09` |
+| `…/ht/94_104001000B823500-RGB8-ht-lossless-l1.j2k` | `91b3e2bc950ca366d5f0e6e026800a0cf699e2771f1f9cee45c7504b8657fbc7` |
+| `…/ht/94_104001000B823500-RGB16-ht-lossless-l1.j2k` | `4ba63f3cf2600ed7adc1f271a1f7a50bd7c97bb0135d85b42375375490472550` |
+| `…/ht/105_104001002F92BB00-RGB8-crop-0-0-10240x1581-ht-lossless-l0.j2k` | `69a5366b5802d6dc2226853c80215f6cac53270c181c842a4c1df1d43a18ebbf` |
+| `…/ht/105_104001002F92BB00-RGB8-crop-0-0-10240x1581-ht-lossless-l1.j2k` | `617d29ecf91298051276375b06236bf19b5f7d5cc4000510ca8908fe00187c2d` |
+| `…/ht/94_104001000B823500-RGB16-ht-lossy-9bpp.j2k` | `b8fbe2bffa4392e1552512646028019eb50701f927b5961a138bc101c81bc397` |
+| `…/ht/94_104001000B823500-RGB8-crop-1913-864-1024x1024-ht-lossy-6bpp.j2k` | `3be7c3d4943eddab1a728eb8754c5d18177e58c6eef4e97f501620b80528814a` |
+| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp.j2k` | `18e45eb93a13417a4827e41e54c0a3905ba9b8a82cb795540b7351b5960aada8` |
+| `…/ht/105_104001002F92BB00-RGB8-crop-4813-278-1024x1024-ht-lossy-6bpp.j2k` | `05527512fa816f031aa967b01f67ffb8c9ec2beb26cae484186229285062deb1` |
+| `…/ht/105_104001002F92BB00-PAN16-crop-4813-278-1024x1024-ht-lossy-4bpp.j2k` | `337adaae892148a31be16b4f517a7cb4db41dfdc78bf1e2abea8ef6001e0bf86` |
 | `…/prepared-final/94_104001000B823500/PAN16.raw` | `6d2a3d930510b887641bff4c7aec491181828e5eabe950447088cb481f13e90c` |
 | `…/prepared-final/94_104001000B823500/RGB8.raw` | `4b3b0f7baf1b13d65fff072ad1f52c7861388463a9b349918b3324d494660fd1` |
 | `…/prepared-final/94_104001000B823500/RGB16.raw` | `11b98f162a80c8d45a50f2ca3f1bc4e8b6d763aa4cc4af6401f340244b074573` |
-| `…/ht/105_104001002F92BB00-RGB8-crop-0-0-10240x1581.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB16-ht-lossy-9bpp-whole.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-RGB8-crop-1913-864-1024x1024-ht-lossy-6bpp-whole.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp-whole.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/105_104001002F92BB00-RGB8-crop-4813-278-1024x1024-ht-lossy-6bpp-whole.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp-region-192-192-640x640.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp-region-192-192-640x640-reduced-1.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
-| `…/ht/105_104001002F92BB00-PAN16-crop-4813-278-1024x1024-ht-lossy-4bpp-whole.raw` | `0000000000000000000000000000000000000000000000000000000000000000` |
+| `…/ht/105_104001002F92BB00-RGB8-crop-0-0-10240x1581.raw` | `f02c10aa3b036facfb3500983a91b6dc73ef8466fc573e5631cb959f20cef6b8` |
+| `…/ht/94_104001000B823500-RGB16-ht-lossy-9bpp-whole.raw` | `b1257869c987c24a967a0130975724560e41139936257d1f00df7326de847b58` |
+| `…/ht/94_104001000B823500-RGB8-crop-1913-864-1024x1024-ht-lossy-6bpp-whole.raw` | `b89c63c7bae1a2076ad65ad8a5e7af44f14db65c7748e3e48fe962a2826e6583` |
+| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp-whole.raw` | `8048946cc387223ddb5adbcf921ff7400a9f52d6ce4c57be80829548b33bfdea` |
+| `…/ht/105_104001002F92BB00-RGB8-crop-4813-278-1024x1024-ht-lossy-6bpp-whole.raw` | `d755472e5a142d39f9baebfc106f2a10a576b9790395f9ba0a6e3e5f24bd58b6` |
+| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp-region-192-192-640x640.raw` | `4408ae40d66f4fa48f96fe969e6d367e5c73a7d58a870cf101f14bc8ab1065bd` |
+| `…/ht/94_104001000B823500-PAN16-crop-1913-864-1024x1024-ht-lossy-4bpp-region-192-192-640x640-reduced-1.raw` | `376e250cae5aab34236e16aa2bcebd7c724c6db167bdc45a8abb0751ed3f070e` |
+| `…/ht/105_104001002F92BB00-PAN16-crop-4813-278-1024x1024-ht-lossy-4bpp-whole.raw` | `13957098d1ccd175be775bfb0e64aee67a12e11b72dcd87f7f7609a6fd78046c` |
 
 ## The HT inputs
 
-No approved store holds an HT stream of a real scene, so the register's streams
-are derivative data, generated locally under the programme's settled decision
+The programme's increment 1 probe found no approved stream that reaches R7 or
+R14, and only four conformance streams that reach R8. The store's other HT
+derivatives are tiled, six-level viewer streams outside these routes'
+single-tile profiles. The register's streams are therefore derivative data, generated locally under the programme's settled decision
 17 from the approved `prepared-final` raws of the development role's Mansfield
 `94_104001000B823500` and the regression role's Tok `105_104001002F92BB00`.
 They sit in one new child of `rareplanes-expanded-v1` under the store's
@@ -100,7 +112,8 @@ lossy endpoint compares with the general Part 1 path's output, written by
 [`--export-reference`](workers.md#derivative-partial-references) through
 `SourceDecoder` alone. The lossy endpoints declare a 200 dB floor. One
 least-significant-bit error in one sample of these images is at most about
-161 dB, so only an exact output passes.
+161 dB, so only an exact output passes. At `2d528c3` the routed decode reproduced
+every one of these references exactly.
 
 **Sizes and rates.** The codec's lossy HT profile, at encode and at decode, is
 at most 1,048,576 pixels with one or three components of 8 or 16 bits and two
@@ -108,8 +121,11 @@ at most 1,048,576 pixels with one or three components of 8 or 16 bits and two
 are 1024×1024 crops from the middle of each scene: (1913, 864) in Mansfield
 and (4813, 278) in Tok. The lossless HT encoder takes at most 16 Mi pixels, and
 Tok's 10651×1581 is over that, so its lossless input is the 10240×1581 crop at
-the origin. The rates are visually lossless ones for archive imagery: 4 bpp
-for 16-bit PAN, 6 bpp for RGB8 and 9 bpp for RGB16.
+the origin. The rates are high-quality archive rates: 4 bpp
+for 16-bit PAN, 6 bpp for RGB8 and 9 bpp for RGB16. The streams reach 47.3 dB (Mansfield
+RGB8), 49.4 dB (Tok RGB8), 70.2 dB (RGB16), 75.2 dB (Mansfield PAN16) and
+80.5 dB (Tok PAN16) against their sources, with a 16-bit peak of 65535 for
+the 16-bit products.
 
 **R14's request shape.** At codec `main` `2d528c3`, R14 serves only a request
 for component zero, in planar storage, of a one-component unsigned 16-bit
