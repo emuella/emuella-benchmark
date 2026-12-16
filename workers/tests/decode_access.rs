@@ -705,6 +705,243 @@ fn reference_export_refuses_other_cases_and_existing_paths() {
     }
 }
 
+/// A lossy HT stream of one unsigned 16-bit component, the shape the codec's
+/// profile-scoped irreversible HT partial route admits, as an encode case.
+fn ht_encode(dir: &Path, components: u16, precision: u8, settings: serde_json::Value) -> Case {
+    let raw = samples(components, precision);
+    let mut c = case(dir, b"", &raw, components, precision, "ht", true);
+    c.operation = Operation::Encode;
+    c.threads = 1;
+    c.input = c.reference.take().unwrap();
+    c.output.lossless = settings.get("target_bpp").is_none();
+    c.output.minimum_psnr_db = (!c.output.lossless).then_some(1.0);
+    for (key, value) in settings.as_object().unwrap() {
+        c.settings.insert(key.clone(), value.clone());
+    }
+    c
+}
+fn export_ht(
+    dir: &Path,
+    case: &Case,
+    path: &Path,
+) -> std::result::Result<serde_json::Value, String> {
+    export_mode("--export-ht", dir, case, &[path])
+}
+/// The decode case of the stream that `export_ht` writes for `encode`, with no
+/// reference yet.
+fn ht_decode(dir: &Path, encode: &Case) -> Case {
+    let path = dir.join("exported.j2k");
+    let summary = export_ht(dir, encode, &path).unwrap();
+    let stream = fs::read(&path).unwrap();
+    assert_eq!(summary["sha256"], json!(sha256(&stream)));
+    assert_eq!(summary["bytes"], json!(stream.len()));
+    assert_eq!(summary["source_exact"], json!(encode.output.lossless));
+    assert_eq!(summary["source_psnr_db"].is_null(), encode.output.lossless);
+    let mut c = encode.clone();
+    c.operation = Operation::Decode;
+    c.settings = BTreeMap::from([("coding".into(), json!("ht"))]);
+    c.input = asset(dir, "authored.j2k", &stream);
+    c.reference = None;
+    c.threads = 2;
+    c
+}
+fn observed_route(response: &WorkerResponse, key: &str) -> serde_json::Value {
+    let observations = response.diagnostics.get("observations");
+    observations
+        .and_then(|observed| observed.get(key))
+        .or_else(|| response.diagnostics.get(key))
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn exported_ht_streams_decode_through_their_native_routes() {
+    for (components, precision, settings, route) in [
+        (
+            1,
+            16,
+            json!({"decomposition_levels": 0}),
+            "ht-lossless-native",
+        ),
+        (
+            3,
+            8,
+            json!({"decomposition_levels": 1}),
+            "ht-lossless-native",
+        ),
+        (
+            1,
+            16,
+            json!({"decomposition_levels": 2, "target_bpp": 8.0}),
+            "ht-lossy-full",
+        ),
+        (
+            3,
+            8,
+            json!({"decomposition_levels": 2, "target_bpp": 6.0}),
+            "ht-lossy-full",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let encode = ht_encode(temp.path(), components, precision, settings);
+        let mut c = ht_decode(temp.path(), &encode);
+        let path = temp.path().join("whole.raw");
+        if encode.output.lossless {
+            // The source is the approved reference, so none is exported.
+            assert!(export(temp.path(), &c, &path).is_err());
+            c.reference = Some(encode.input.clone());
+        } else {
+            let summary = export(temp.path(), &c, &path).unwrap();
+            assert_eq!(summary["routed_identical"], json!(true));
+            assert_eq!(summary["routed_route"], json!(route));
+            c.reference = Some(asset(temp.path(), "kept.raw", &fs::read(&path).unwrap()));
+            // No inexact output reaches this floor.
+            c.output.minimum_psnr_db = Some(200.0);
+        }
+        let response = invoke_with(temp.path(), c, true);
+        output(&response, "decode");
+        assert!(response.correctness.as_ref().unwrap().exact);
+        assert_eq!(observed_route(&response, "headline_route"), json!(route));
+    }
+}
+
+#[test]
+fn a_planar_component_reaches_the_lossy_ht_partial_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = json!({"decomposition_levels": 2, "target_bpp": 8.0});
+    let whole = ht_decode(temp.path(), &ht_encode(temp.path(), 1, 16, settings));
+    let region = Region {
+        x: 13,
+        y: 7,
+        width: 41,
+        height: 29,
+    };
+    let mut reduced = whole.clone();
+    reduced.output.reduction = 1;
+    reduced.output.image.width = WIDTH.div_ceil(2);
+    reduced.output.image.height = HEIGHT.div_ceil(2);
+    let mut windowed = whole.clone();
+    windowed.output.region = Some(region);
+    windowed.output.image.width = 41;
+    windowed.output.image.height = 29;
+    let sequence = with_access(whole, "workspace_window_sequence", Some(32));
+    for (name, mut c, key) in [
+        ("region", windowed, "headline_route"),
+        ("reduced", reduced, "headline_route"),
+        ("sequence", sequence, "first_window_route"),
+    ] {
+        let mut exported = c.clone();
+        if name == "sequence" {
+            // The sequence delivers the whole image, so it shares its reference.
+            exported.settings.remove("access");
+            exported.settings.remove("window");
+        } else {
+            exported
+                .settings
+                .insert("planar_component".into(), json!(0));
+        }
+        let path = temp.path().join(format!("{name}.raw"));
+        let summary = export(temp.path(), &exported, &path).unwrap();
+        assert_eq!(summary["routed_identical"], json!(true), "{name}");
+        c.reference = Some(asset(temp.path(), "kept.raw", &fs::read(&path).unwrap()));
+        c.output.minimum_psnr_db = Some(200.0);
+        // Without the setting, the same output comes from another route.
+        let other = invoke_with(temp.path(), c.clone(), true);
+        assert_ne!(
+            observed_route(&other, key),
+            json!("ht-lossy-partial"),
+            "{name}"
+        );
+        c.settings.insert("planar_component".into(), json!(0));
+        let response = invoke_with(temp.path(), c, true);
+        assert_eq!(response.status, WorkerStatus::Ok, "{:?}", response.message);
+        assert!(response.correctness.as_ref().unwrap().exact, "{name}");
+        assert_eq!(
+            observed_route(&response, key),
+            json!("ht-lossy-partial"),
+            "{name}"
+        );
+        assert_eq!(
+            response.diagnostics["decode_output"]["sha256"],
+            other.diagnostics["decode_output"]["sha256"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_planar_component_outside_a_partial_decode_is_refused() {
+    let planar = |mut c: Case, value: serde_json::Value| {
+        c.settings.insert("planar_component".into(), value);
+        c
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let whole = classic(temp.path(), 1, 8);
+    let mut reduced = whole.clone();
+    reduced.output.reduction = 1;
+    let colour_temp = tempfile::tempdir().unwrap();
+    let mut colour = classic(colour_temp.path(), 3, 8);
+    colour.output.reduction = 1;
+    let mut encode = whole.clone();
+    encode.operation = Operation::Encode;
+    for (name, c) in [
+        ("whole image", whole.clone()),
+        ("three components", colour),
+        ("encode", encode),
+        (
+            "decode_into",
+            with_access(whole.clone(), "decode_into", None),
+        ),
+        ("walk", with_access(whole, "source_window_walk", Some(32))),
+    ] {
+        let response = invoke(temp.path(), planar(c, json!(0)));
+        assert_eq!(response.status, WorkerStatus::Unsupported, "{name}");
+    }
+    for value in [json!(1), json!("0"), json!(null)] {
+        let response = invoke(temp.path(), planar(reduced.clone(), value.clone()));
+        assert_eq!(response.status, WorkerStatus::Failed, "{value}");
+    }
+}
+
+#[test]
+fn ht_export_refuses_other_cases_and_existing_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let lossless = ht_encode(temp.path(), 1, 8, json!({"decomposition_levels": 1}));
+    let existing = temp.path().join("existing.j2k");
+    fs::write(&existing, b"kept").unwrap();
+    assert!(export_ht(temp.path(), &lossless, &existing).is_err());
+    assert_eq!(fs::read(&existing).unwrap(), b"kept");
+    let with = |key: &str, value: serde_json::Value| {
+        let mut c = lossless.clone();
+        c.settings.insert(key.into(), value);
+        c
+    };
+    let mut decode = lossless.clone();
+    decode.operation = Operation::Decode;
+    decode.reference = Some(lossless.input.clone());
+    let mut floor = ht_encode(
+        temp.path(),
+        1,
+        8,
+        json!({"decomposition_levels": 2, "target_bpp": 2.0}),
+    );
+    floor.output.minimum_psnr_db = Some(200.0);
+    let mut changed = lossless.clone();
+    changed.input.sha256 = sha256(b"another source");
+    for (name, c) in [
+        ("classic", with("coding", json!("classic"))),
+        ("lossless rate", with("target_bpp", json!(2.0))),
+        ("access", with("access", json!("decode"))),
+        ("decode", decode),
+        ("below the floor", floor),
+        ("changed source", changed),
+    ] {
+        let path = temp.path().join("refused.j2k");
+        assert!(export_ht(temp.path(), &c, &path).is_err(), "{name}");
+        assert!(!path.exists(), "{name}");
+    }
+}
+
 /// A generation case over a 2x2-cell image, with a region that spans all four
 /// cells. The declared input identity is unused until the stream exists.
 fn generation(layout: &str) -> Case {

@@ -1,4 +1,4 @@
-"""The frozen P4 and P5 retirement registers and their binding to authored stores; no codec is run."""
+"""The frozen P4, P5 and P6 retirement registers and their binding to authored stores; no codec is run."""
 import copy
 import hashlib
 import importlib.util
@@ -251,6 +251,94 @@ class FrozenP5Register(unittest.TestCase):
         self.assertIn(f'`{digest}`', document)
 
 
+class FrozenP6Register(unittest.TestCase):
+    def setUp(self):
+        self.protocol = rr.load_frozen(rr.P6)
+
+    def test_register_is_the_p6_ht_design(self):
+        protocol = self.protocol
+        self.assertEqual(protocol['acceptance'], dict(
+            policy=fp.RETIREMENT, pairs=20, time_upper_bound=0.05, rss_percent=110))
+        self.assertEqual((protocol['timeout_ms'], protocol['max_observation_seconds']),
+                         (6_000, 7200))
+        # (6 s + 0.1 s) x 1,120 processes + 60 s = 6,892 s, inside the two-hour window.
+        self.assertEqual(fp.validate(protocol), 20)
+        sequence = ('workspace_window_sequence', None, 0)
+        region = (192, 192, 640, 640)
+        expected = {
+            'mansfield-pan16-lossless-l1': ('decode', None, 0),
+            'mansfield-rgb8-lossless-l0': ('decode', None, 0),
+            'mansfield-rgb8-lossless-l1': ('decode', None, 0),
+            'mansfield-rgb16-lossless-l1': ('decode', None, 0),
+            'tok-rgb8-lossless-l0': ('decode', None, 0),
+            'tok-rgb8-lossless-l1': ('decode', None, 0),
+            'mansfield-rgb16-lossy': ('decode', None, 0),
+            'mansfield-rgb8-lossy': ('decode', None, 0),
+            'mansfield-pan16-lossy': ('decode', None, 0),
+            'tok-rgb8-lossy': ('decode', None, 0),
+            'mansfield-pan16-lossy-window-sequence-256': sequence,
+            'mansfield-pan16-lossy-region-640': ('decode', region, 0),
+            'mansfield-pan16-lossy-region-640-reduced-1': ('decode', region, 1),
+            'tok-pan16-lossy-window-sequence-256': sequence,
+        }
+        actual = {}
+        for endpoint in protocol['endpoints']:
+            settings, output = endpoint['settings'], endpoint['output']
+            self.assertEqual(settings['coding'], 'ht')
+            windowed = settings['access'] == 'workspace_window_sequence'
+            self.assertEqual(settings.get('window'), 256 if windowed else None)
+            crop = output['region'] and tuple(output['region'][k]
+                                              for k in ('x', 'y', 'width', 'height'))
+            actual[endpoint['id']] = (settings['access'], crop, output['reduction'])
+            # A partial request selects component zero in planar storage, the
+            # one shape that reaches R14.
+            partial = windowed or crop is not None or output['reduction'] != 0
+            self.assertEqual(settings.get('planar_component'), 0 if partial else None)
+            if partial:
+                self.assertEqual((endpoint['image']['components'],
+                                  endpoint['image']['precision']), (1, 16))
+            lossless = '-lossless-' in endpoint['id']
+            self.assertEqual(output['lossless'], lossless)
+            self.assertEqual(output['minimum_psnr_db'], None if lossless else 200)
+        self.assertEqual(actual, {f'{stem}-t{threads}': request
+                                  for stem, request in expected.items() for threads in (1, 8)})
+        self.assertEqual(len(protocol['endpoints']), 28)
+
+    def test_every_stream_has_one_complete_recipe_over_an_approved_source(self):
+        streams = rr.ht_streams(self.protocol)
+        self.assertEqual(len(streams), 11)
+        for store_path, stream in streams.items():
+            provenance, image = stream['asset']['provenance'], stream['image']
+            self.assertRegex(provenance['source'],
+                             r'^rareplanes-expanded-v1/prepared-final/'
+                             r'(94_104001000B823500|105_104001002F92BB00)/')
+            lossy = 'target_bpp' in provenance
+            self.assertEqual('-ht-lossy-' in store_path, lossy)
+            size = tuple(map(int, provenance['source_size'].split('x')))
+            if 'source_crop' in provenance:
+                x, y, width, height = map(int, provenance['source_crop'].split(','))
+                self.assertLessEqual((x + width, y + height), size)
+                self.assertLessEqual(y + height, size[1])
+                size = (width, height)
+            self.assertEqual((image['width'], image['height']), size)
+            # The codec's encoder caps: 1 Mi pixels lossy, 16 Mi lossless.
+            self.assertLessEqual(size[0] * size[1], 1 << 20 if lossy else 1 << 24)
+            self.assertEqual(provenance['decomposition_levels'] == '2', lossy)
+        # A lossless endpoint compares with the raw that its stream encodes.
+        for endpoint in self.protocol['endpoints']:
+            if endpoint['output']['lossless']:
+                provenance = endpoint['input']['provenance']
+                self.assertEqual(endpoint['reference']['path'],
+                                 rr.ht_crop_path(provenance) or provenance['source'])
+        self.assertEqual(len(rr.ht_references(self.protocol)), 7)
+
+    def test_documentation_records_every_identity(self):
+        document = (rr.ROOT / 'docs/engine-route-p6-retirement.md').read_text()
+        self.assertIn(f'`{rr.sha256_file(rr.P6)}`', document)
+        for asset in rr.assets(self.protocol):
+            self.assertIn(f'`{asset["sha256"]}`', document, asset['path'])
+
+
 class Binding(unittest.TestCase):
     """`declare` and `verify` against an authored store tree."""
 
@@ -322,6 +410,13 @@ class BindingP5(Binding):
         retained = p4.retained(rr.declare(p4.testdata, p4.frozen))
         with self.assertRaisesRegex(ValueError, 'did not freeze'):
             rr.verify(retained, self.frozen)
+
+
+class BindingP6(BindingP5):
+    """The same binding checks for the P6 register, which refuses P4's runs."""
+
+    REGISTER = rr.P6
+
 
 # Stands in for `emuella-worker --export-reference`: writes the bytes FAKE_EXPORT
 # names for the case's id and reports them as the worker does.
@@ -491,6 +586,167 @@ for key, path in zip(('stream', 'reference'), sys.argv[3:], strict=True):
     summary[key] = dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
 print(json.dumps(summary))
 """
+
+
+# Stands in for `emuella-worker --export-ht` and `--export-reference`: a stream
+# is its source behind a prefix of its settings, and a reference the request's
+# bytes. It requires the child's notice and attribution to be there already.
+FAKE_HT_WORKER = """#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+mode, case, path = sys.argv[1], json.load(open(sys.argv[2])), Path(sys.argv[3])
+assert (path.parent / 'LICENSE.txt').exists() and (path.parent / 'ATTRIBUTION.md').exists()
+assert case['reference'] is None and case['threads'] == 1
+source = open(case['input']['path'], 'rb').read()
+assert hashlib.sha256(source).hexdigest() == case['input']['sha256']
+if mode == '--export-ht':
+    assert case['operation'] == 'encode'
+    assert case['output']['lossless'] == ('target_bpp' not in case['settings'])
+    data = json.dumps(case['settings'], sort_keys=True).encode() + source
+    summary = dict(source_exact=case['output']['lossless'], routed_route='ht')
+else:
+    assert mode == '--export-reference' and case['operation'] == 'decode'
+    data = json.dumps([case['settings'], case['output']], sort_keys=True).encode()
+    summary = dict(general_path='SourceDecoder', routed_route='ht',
+                   routed_identical=os.environ.get('FAKE_HT_MISMATCH') != case['id'])
+with open(path, 'xb') as handle:
+    handle.write(data)
+print(json.dumps(dict(summary, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))))
+"""
+
+
+class HtDerivatives(unittest.TestCase):
+    """`ht` against an authored store with the register's design over small images."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.testdata = self.root / 'artefacts'
+        protocol = rr.load_frozen(rr.P6)
+        self.sources = {}
+        for endpoint in protocol['endpoints']:
+            provenance, shape = endpoint['input']['provenance'], endpoint['image']
+            source = provenance['source']
+            pixel = shape['components'] * shape['precision'] // 8
+            if source not in self.sources:
+                content = bytes((i * 7 + len(self.sources)) % 251 for i in range(8 * 6 * pixel))
+                located = self.testdata / source
+                located.parent.mkdir(parents=True, exist_ok=True)
+                located.write_bytes(content)
+                self.sources[source] = content
+            provenance['source_sha256'] = hashlib.sha256(self.sources[source]).hexdigest()
+            provenance['source_size'] = '8x6'
+            width, height = 8, 6
+            if 'source_crop' in provenance:
+                provenance['source_crop'] = '2,1,4,3'
+                width, height = 4, 3
+            shape.update(width=width, height=height)
+            reference = endpoint['reference']
+            if reference['path'] in self.sources:
+                reference['sha256'] = provenance['source_sha256']
+            elif endpoint['output']['lossless']:
+                reference['path'] = rr.ht_crop_path(provenance)
+                reference['provenance']['store_path'] = reference['path']
+        notice = self.testdata / rr.NOTICE
+        notice.parent.mkdir(parents=True)
+        notice.write_bytes(b'notice')
+        original = rr.NOTICE_SHA256
+        rr.NOTICE_SHA256 = hashlib.sha256(b'notice').hexdigest()
+        self.addCleanup(setattr, rr, 'NOTICE_SHA256', original)
+        self.build = self.root / 'build'
+        self.build.mkdir()
+        worker = self.build / 'emuella-worker'
+        worker.write_text(FAKE_HT_WORKER)
+        worker.chmod(0o755)
+        (self.build / 'build-provenance.json').write_text(json.dumps(dict(
+            emuella_revision='a' * 40, emuella_tree='b' * 40, profile='release',
+            features=['parallel'], source_sha256={'workers/src/bin/emuella.rs': 'c' * 64})))
+        self.frozen = self.root / 'frozen.json'
+        self.child = self.testdata / rr.HT
+        self.protocol = protocol
+        self.freeze(protocol)
+
+    def freeze(self, protocol):
+        self.frozen.write_text(json.dumps(protocol))
+
+    def fill(self):
+        """Freeze the identities that a first generation records."""
+        with self.assertRaisesRegex(RuntimeError, 'differs from its frozen identity'):
+            rr.ht(self.testdata, self.build, self.frozen)
+        for asset in rr.assets(self.protocol):
+            asset['sha256'] = rr.sha256_file(self.testdata / asset['path'])
+        self.freeze(self.protocol)
+        self.child.rename(self.root / 'first')
+
+    def test_ht_fills_one_new_child_that_the_register_then_declares(self):
+        self.fill()
+        lineage = rr.ht(self.testdata, self.build, self.frozen)
+        self.assertEqual(json.loads((self.child / 'lineage.json').read_text()), lineage)
+        self.assertEqual((self.child / 'LICENSE.txt').read_bytes(), b'notice')
+        self.assertEqual((len(lineage['crops']), len(lineage['streams']),
+                          len(lineage['references'])), (4, 11, 7))
+        files = {Path(record['store_path']).name for key in ('crops', 'streams', 'references')
+                 for record in lineage[key]}
+        self.assertEqual({p.name for p in self.child.iterdir()},
+                         files | {'LICENSE.txt', 'ATTRIBUTION.md', 'lineage.json'})
+        for record in lineage['crops']:
+            whole = self.sources[record['source']['store_path']]
+            pixel = record['image']['components'] * record['image']['precision'] // 8
+            self.assertEqual((self.testdata / record['store_path']).read_bytes(), b''.join(
+                whole[(y * 8 + 2) * pixel:(y * 8 + 6) * pixel] for y in (1, 2, 3)))
+        for record in lineage['streams']:
+            lossy = '-ht-lossy-' in record['store_path']
+            self.assertEqual('target_bpp' in record['settings'], lossy)
+            self.assertEqual('-crop-' in record['encoder_input']['store_path'],
+                             '-crop-' in record['store_path'])
+        rr.declare(self.testdata, self.frozen)
+        for source, content in self.sources.items():
+            self.assertEqual((self.testdata / source).read_bytes(), content)
+
+    def test_a_mismatch_fails_after_recording_it(self):
+        self.fill()
+        name = '94_104001000B823500-RGB16-ht-lossy-9bpp-whole'
+        os.environ['FAKE_HT_MISMATCH'] = name
+        self.addCleanup(os.environ.pop, 'FAKE_HT_MISMATCH', None)
+        with self.assertRaisesRegex(RuntimeError, f'^routed decode differs from .*{name}.raw$'):
+            rr.ht(self.testdata, self.build, self.frozen)
+        lineage = json.loads((self.child / 'lineage.json').read_text())
+        self.assertEqual([Path(r['store_path']).stem for r in lineage['references']
+                          if not r['routed_identical']], [name])
+
+    def test_nothing_is_created_over_a_child_or_from_a_changed_store(self):
+        source = self.testdata / next(iter(self.sources))
+        content = source.read_bytes()
+        source.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'differs from its frozen identity'):
+            rr.ht(self.testdata, self.build, self.frozen)
+        source.write_bytes(content)
+        (self.testdata / rr.NOTICE).write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'licence notice'):
+            rr.ht(self.testdata, self.build, self.frozen)
+        (self.testdata / rr.NOTICE).write_bytes(b'notice')
+        self.assertFalse(self.child.exists())
+        self.child.mkdir()
+        (self.child / 'kept').write_bytes(b'kept')
+        with self.assertRaises(FileExistsError):
+            rr.ht(self.testdata, self.build, self.frozen)
+        self.assertEqual([p.name for p in self.child.iterdir()], ['kept'])
+
+    def test_a_derivative_has_one_recipe_and_one_request(self):
+        recipe = copy.deepcopy(self.protocol)
+        recipe['endpoints'][0]['input']['provenance']['decomposition_levels'] = '0'
+        with self.assertRaisesRegex(ValueError, 'declare different streams'):
+            rr.ht_streams(recipe)
+        shared = copy.deepcopy(self.protocol)
+        region = next(e for e in shared['endpoints'] if '-region-640-t1' in e['id'])
+        region['output']['region']['x'] += 1
+        with self.assertRaisesRegex(ValueError, 'request different outputs'):
+            rr.ht_references(shared)
+        for register in (rr.P4, rr.P5):
+            with self.assertRaisesRegex(ValueError, 'no HT derivative'):
+                rr.ht(self.testdata, self.build, register)
+
 
 
 class GeneratedInputs(unittest.TestCase):

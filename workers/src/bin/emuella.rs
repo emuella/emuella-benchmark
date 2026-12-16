@@ -39,8 +39,44 @@ fn max_quality_layers(c: &Case) -> Result<Option<u16>> {
         .map(|layers| Some(layers as u16))
         .ok_or_else(|| "max_quality_layers must be an integer in 1..=65535".into())
 }
+/// Whether the case requests component zero in planar storage, as a
+/// single-band block reader does: the setting `planar_component` with the value
+/// 0. Only such a request reaches the codec's profile-scoped partial route for
+/// irreversible HT (R14). It selects the one component of a one-component image
+/// for a region or reduced `decode` and for `workspace_window_sequence`; every
+/// other use is refused as unsupported.
+fn planar_component(c: &Case) -> Result<bool> {
+    let Some(value) = c.settings.get("planar_component") else {
+        return Ok(false);
+    };
+    if value.as_u64() != Some(0) {
+        return Err("planar_component must be the integer 0".into());
+    }
+    let partial = match string(c, "access", "decode")? {
+        "decode" => c.output.region.is_some() || c.output.reduction != 0,
+        "workspace_window_sequence" => true,
+        _ => false,
+    };
+    if c.operation != Operation::Decode || !partial || c.image.components != 1 {
+        return Err(
+            "unsupported planar_component: requires a partial decode of one component".into(),
+        );
+    }
+    Ok(true)
+}
+/// `options` with the case's component selection and target layout: the codec's
+/// defaults, or component zero in planar storage.
+fn selected(c: &Case, options: codec::PartialDecodeOptions) -> codec::PartialDecodeOptions {
+    if planar_component(c) == Ok(true) {
+        options
+            .with_components(codec::ComponentSelection::Indices(vec![0]))
+            .with_target_layout(codec::ComponentLayout::Planar)
+    } else {
+        options
+    }
+}
 fn partial(c: &Case) -> codec::PartialDecodeOptions {
-    codec::PartialDecodeOptions::default()
+    let options = codec::PartialDecodeOptions::default()
         .with_max_quality_layers(max_quality_layers(c).ok().flatten())
         .with_region(c.output.region.as_ref().map(|r| codec::Region {
             x: r.x,
@@ -54,7 +90,16 @@ fn partial(c: &Case) -> codec::PartialDecodeOptions {
             codec::ResolutionLevel::Reduced {
                 discard_levels: c.output.reduction,
             }
-        })
+        });
+    selected(c, options)
+}
+/// One window's request in a `workspace_window_sequence`: interleaved, or the
+/// case's planar component.
+fn window_request(c: &Case, window: codec::Region) -> codec::PartialDecodeOptions {
+    let options = codec::PartialDecodeOptions::default()
+        .with_region(Some(window))
+        .with_target_layout(codec::ComponentLayout::Interleaved);
+    selected(c, options)
 }
 fn full_options() -> codec::DecodeOptions {
     options_for(codec::ComponentLayout::Interleaved)
@@ -494,13 +539,7 @@ fn window_walk<'s>(
 }
 /// The caller's sizing step for the window sequence, outside timing.
 fn window_template(input: &[u8], c: &Case) -> Result<codec::ImageInfo> {
-    let info = codec::decode_partial_info(
-        input,
-        &codec::PartialDecodeOptions::default()
-            .with_region(Some(area(c)))
-            .with_target_layout(codec::ComponentLayout::Interleaved),
-    )
-    .map_err(error)?;
+    let info = codec::decode_partial_info(input, &window_request(c, area(c))).map_err(error)?;
     let spec = &c.output.image;
     if info.width != spec.width
         || info.height != spec.height
@@ -529,30 +568,58 @@ fn workspace_window_sequence(
             template.components,
             template.sample_format,
             template.color_model,
-            codec::ComponentLayout::Interleaved,
+            template.layout,
         )
         .map_err(error)?;
         let stride_bytes = window.width as usize * components * bytes;
         let mut samples = vec![0_u8; stride_bytes * window.height as usize];
-        codec::decode_partial_into_with_workspace(
-            input,
-            &mut codec::ImageViewMut::Interleaved {
+        let mut decode_window = |target: &mut codec::ImageViewMut<'_>| {
+            let request = window_request(c, *window);
+            codec::decode_partial_into_with_workspace(input, target, &request, &mut workspace)
+                .map_err(error)
+        };
+        if template.layout == codec::ComponentLayout::Planar {
+            // One component, so its plane is the packed window.
+            let mut planes = [codec::PlaneMut::new(
+                &mut samples,
+                window.width,
+                window.height,
+                stride_bytes,
+                template.sample_format,
+            )
+            .map_err(error)?];
+            decode_window(&mut codec::ImageViewMut::Planar {
+                info: &info,
+                planes: &mut planes,
+            })?;
+        } else {
+            decode_window(&mut codec::ImageViewMut::Interleaved {
                 info: &info,
                 samples: &mut samples,
                 stride_bytes,
-            },
-            &codec::PartialDecodeOptions::default()
-                .with_region(Some(*window))
-                .with_target_layout(codec::ComponentLayout::Interleaved),
-            &mut workspace,
-        )
-        .map_err(error)?;
+            })?;
+        }
         place(&mut output, c, window, &samples, components, 0);
     }
     Ok(output)
 }
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+/// The case's headline call through the codec's core diagnostic entry point.
+fn headline_with_route(
+    stream: &[u8],
+    c: &Case,
+) -> Result<(codec::Image, emuella_j2k_core::DecodeRoute)> {
+    if c.output.region.is_some() || c.output.reduction != 0 {
+        emuella_j2k_core::decode_partial_with_route(stream, &partial(c))
+    } else {
+        emuella_j2k_core::decode_with_route(
+            stream,
+            &full_options().with_max_quality_layers(max_quality_layers(c)?),
+        )
+    }
+    .map_err(error)
 }
 /// The routes the codec reports, through its core diagnostic entry points, for
 /// the case's headline call and, for a windowed access, for the first window
@@ -568,15 +635,7 @@ fn routes(
     window: Option<u32>,
     digest: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
-    let (image, route) = if c.output.region.is_some() || c.output.reduction != 0 {
-        emuella_j2k_core::decode_partial_with_route(stream, &partial(c))
-    } else {
-        emuella_j2k_core::decode_with_route(
-            stream,
-            &full_options().with_max_quality_layers(max_quality_layers(c)?),
-        )
-    }
-    .map_err(error)?;
+    let (image, route) = headline_with_route(stream, c)?;
     if sha256(&pixels(image, &c.output.image)?) != digest {
         return Err("routed headline output differs from the recorded digest".into());
     }
@@ -586,13 +645,9 @@ fn routes(
         let first = *windows(c, window)?
             .first()
             .ok_or("window sequence is empty")?;
-        let (_, route) = emuella_j2k_core::decode_partial_with_route(
-            stream,
-            &codec::PartialDecodeOptions::default()
-                .with_region(Some(first))
-                .with_target_layout(codec::ComponentLayout::Interleaved),
-        )
-        .map_err(error)?;
+        let (_, route) =
+            emuella_j2k_core::decode_partial_with_route(stream, &window_request(c, first))
+                .map_err(error)?;
         observed.insert("first_window_route".into(), serde_json::json!(route.name()));
     }
     if access == Access::DecodeIntoPlanar {
@@ -643,8 +698,10 @@ fn check_decode_input(input: &[u8], c: &Case, coding: &str) -> Result<()> {
     }
     Ok(())
 }
-/// Write the general Part 1 path's output for one lossless classic region or
-/// reduced `decode` case as a new raw reference at `path`, and describe it.
+/// Write the general Part 1 path's output for one `decode` case as a new raw
+/// reference at `path`, and describe it. The case is a lossless classic region
+/// or reduction, or any irreversible HT request: no approved product holds the
+/// exact output of a lossy stream, even for the whole image.
 ///
 /// The reference comes from `SourceDecoder`, which serves every request
 /// through the general path alone, never from the routed `decode_partial`
@@ -657,32 +714,37 @@ fn export_reference(c: &Case, path: &std::path::Path) -> Result<serde_json::Valu
     let mut checked = c.clone();
     checked.reference = Some(c.input.clone());
     checked.validate().map_err(|e| e.to_string())?;
+    let partial_request = c.output.region.is_some() || c.output.reduction != 0;
+    let (coding, setting) = if c.output.lossless {
+        ("classic", "access")
+    } else {
+        ("ht", "planar_component")
+    };
     if c.operation != Operation::Decode
         || c.reference.is_some()
-        || !c.output.lossless
         || c.output.colour != "native"
         || c.output.container != "j2k"
         || c.settings
             .keys()
-            .any(|key| key != "coding" && key != "access")
-        || string(c, "coding", "")? != "classic"
+            .any(|key| key != "coding" && key != "access" && key != setting)
+        || string(c, "coding", "")? != coding
         || string(c, "access", "decode")? != "decode"
-        || (c.output.region.is_none() && c.output.reduction == 0)
+        || (c.output.lossless && !partial_request)
     {
         return Err(
-            "reference export requires a lossless native classic region or reduced \
-                    decode case with no reference"
+            "reference export requires a native decode case with no reference: a lossless \
+             classic region or reduction, or a lossy ht request"
                 .into(),
         );
     }
+    planar_component(c)?;
     let input = asset(&c.input)?;
-    check_decode_input(&input, c, "classic")?;
+    check_decode_input(&input, c, coding)?;
     let general = codec::SourceDecoder::open(codec::SliceSource::new(&input))
         .and_then(|decoder| decoder.decode(&partial(c)))
         .map_err(error)?;
     let general = pixels(general, &c.output.image)?;
-    let (routed, route) =
-        emuella_j2k_core::decode_partial_with_route(&input, &partial(c)).map_err(error)?;
+    let (routed, route) = headline_with_route(&input, c)?;
     let routed_identical = pixels(routed, &c.output.image)? == general;
     write_new(path, &general)?;
     Ok(serde_json::json!({
@@ -768,6 +830,141 @@ fn export_generated(
         "scene_identical": true,
     }))
 }
+/// The decomposition levels and the target rate of a case. Only a lossy encode
+/// has a rate; it requires two levels and an `f32` rate.
+fn encode_settings(c: &Case) -> Result<(u8, f32)> {
+    let levels = levels(c, if c.output.lossless { 0 } else { 2 })?;
+    if !c.output.lossless && c.operation == Operation::Encode && levels != 2 {
+        return Err("unsupported lossy decomposition count (requires 2)".into());
+    }
+    if c.output.lossless || c.operation == Operation::Decode {
+        return Ok((levels, 1.0));
+    }
+    if !c.settings.contains_key("target_bpp") {
+        return Err("unsupported lossy encode without target_bpp".into());
+    }
+    let rate = number(c, "target_bpp", 1.0)?;
+    if (rate as f32) as f64 != rate {
+        return Err("unsupported target_bpp: must be exactly representable as f32".into());
+    }
+    Ok((levels, rate as f32))
+}
+/// The facade's description of the case's packed interleaved source image.
+fn source_info(c: &Case) -> Result<codec::ImageInfo> {
+    codec::ImageInfo::new(
+        c.image.width,
+        c.image.height,
+        c.image.components,
+        expected_format(&c.image),
+        if c.image.components == 1 {
+            codec::ColorModel::Grayscale
+        } else if c.image.components == 3 {
+            codec::ColorModel::Rgb
+        } else {
+            codec::ColorModel::Unknown
+        },
+        codec::ComponentLayout::Interleaved,
+    )
+    .map_err(error)
+}
+fn encode(
+    input: &[u8],
+    c: &Case,
+    info: &codec::ImageInfo,
+    coding: &str,
+    levels: u8,
+    rate: f32,
+) -> Result<Vec<u8>> {
+    let view = codec::ImageView::Interleaved {
+        info,
+        samples: input,
+        stride_bytes: c.image.width as usize
+            * usize::from(c.image.components)
+            * usize::from(c.image.precision / 8),
+    };
+    match (coding, c.output.lossless) {
+        ("ht", true) => codec::encode_htj2k(
+            view,
+            &codec::Htj2kEncodeOptions::default().with_decomposition_levels(levels),
+        ),
+        ("ht", false) => {
+            codec::encode_htj2k_lossy(view, &codec::Htj2kLossyEncodeOptions::new(rate))
+        }
+        _ => codec::encode(
+            view,
+            &codec::EncodeOptions::default()
+                .with_format(codec::OutputFormat::J2kCodestream)
+                .with_decomposition_levels(levels)
+                .with_transform(if c.output.lossless {
+                    codec::WaveletTransform::Reversible53
+                } else {
+                    codec::WaveletTransform::Irreversible97
+                })
+                .with_quality(if c.output.lossless {
+                    codec::EncodeQuality::Lossless
+                } else {
+                    codec::EncodeQuality::TargetRate {
+                        bits_per_pixel: rate,
+                    }
+                }),
+        ),
+    }
+    .map_err(error)
+}
+/// Write the HT codestream of one `ht` encode case at `stream`, and describe it.
+///
+/// The case's settings are those of an encode batch: `decomposition_levels`,
+/// and `target_bpp` for a lossy stream. The written stream's headline decode is
+/// compared with the source: a lossless stream must reproduce it exactly, and a
+/// lossy one must reach the case's PSNR floor. The export is refused otherwise.
+/// The path must not exist, and a refused case creates nothing.
+fn export_ht(c: &Case, stream: &std::path::Path) -> Result<serde_json::Value> {
+    let request = WorkerRequest {
+        schema_version: SCHEMA_VERSION,
+        request_id: c.id.clone(),
+        case: c.clone(),
+        protocol: Protocol::default(),
+        diagnostic: false,
+    };
+    validate(
+        &request,
+        Boundary::CodecOperation,
+        &["coding", "decomposition_levels", "target_bpp"],
+    )?;
+    if c.operation != Operation::Encode
+        || c.reference.is_some()
+        || string(c, "coding", "")? != "ht"
+        || (c.output.lossless && c.settings.contains_key("target_bpp"))
+    {
+        return Err("ht export requires an ht encode case with no reference".into());
+    }
+    let (levels, rate) = encode_settings(c)?;
+    let input = asset(&c.input)?;
+    let source = raw(&input, &c.image)?;
+    let encoded = encode(&input, c, &source_info(c)?, "ht", levels, rate)?;
+    let (decoded, route) = headline_with_route(&encoded, c)?;
+    let decoded = raw(&pixels(decoded, &c.output.image)?, &c.output.image)?;
+    let quality = emuella_benchmark::metrics::measure(&source, &decoded, &c.output.image)
+        .map_err(|e| e.to_string())?;
+    if c.output.lossless && !quality.exact {
+        return Err("the ht stream does not decode to its source".into());
+    }
+    if let (Some(psnr), Some(floor)) = (quality.psnr_db, c.output.minimum_psnr_db)
+        && psnr < floor
+    {
+        return Err(format!(
+            "the ht stream's PSNR of {psnr} dB is below the case's floor"
+        ));
+    }
+    write_new(stream, &encoded)?;
+    Ok(serde_json::json!({
+        "sha256": sha256(&encoded),
+        "bytes": encoded.len(),
+        "source_exact": quality.exact,
+        "source_psnr_db": quality.psnr_db,
+        "routed_route": route.name(),
+    }))
+}
 /// Create `path` exclusively with `bytes`.
 fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -801,11 +998,13 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             "access",
             "window",
             "max_quality_layers",
+            "planar_component",
         ],
     )?;
     let c = &r.case;
     let (access, window) = access(c)?;
     max_quality_layers(c)?;
+    planar_component(c)?;
     let coding = string(c, "coding", "classic")?;
     if !["classic", "ht"].contains(&coding) {
         return Err("unsupported coding family".into());
@@ -819,22 +1018,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     if c.output.lossless && c.settings.contains_key("target_bpp") {
         return Err("unsupported lossless target_bpp".into());
     }
-    let levels = levels(c, if c.output.lossless { 0 } else { 2 })?;
-    if !c.output.lossless && c.operation == Operation::Encode && levels != 2 {
-        return Err("unsupported lossy decomposition count (requires 2)".into());
-    }
-    let rate = if !c.output.lossless && c.operation == Operation::Encode {
-        if !c.settings.contains_key("target_bpp") {
-            return Err("unsupported lossy encode without target_bpp".into());
-        }
-        let rate = number(c, "target_bpp", 1.0)?;
-        if (rate as f32) as f64 != rate {
-            return Err("unsupported target_bpp: must be exactly representable as f32".into());
-        }
-        rate as f32
-    } else {
-        1.0
-    };
+    let (levels, rate) = encode_settings(c)?;
     let input = asset(&c.input)?;
     if c.operation == Operation::Decode {
         check_decode_input(&input, c, coding)?;
@@ -851,65 +1035,11 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         "global_threads": rayon::current_num_threads(),
         "caller_in_rayon_pool": rayon::current_thread_index().is_some(),
     });
-    let info = codec::ImageInfo::new(
-        c.image.width,
-        c.image.height,
-        c.image.components,
-        if c.image.precision == 8 {
-            codec::SampleFormat::U8
-        } else {
-            codec::SampleFormat::U16_LE
-        },
-        if c.image.components == 1 {
-            codec::ColorModel::Grayscale
-        } else if c.image.components == 3 {
-            codec::ColorModel::Rgb
-        } else {
-            codec::ColorModel::Unknown
-        },
-        codec::ComponentLayout::Interleaved,
-    )
-    .map_err(error)?;
+    let info = source_info(c)?;
     if c.operation == Operation::Encode {
         raw(&input, &c.image)?;
     }
-    let encode = || {
-        let view = codec::ImageView::Interleaved {
-            info: &info,
-            samples: &input,
-            stride_bytes: c.image.width as usize
-                * usize::from(c.image.components)
-                * usize::from(c.image.precision / 8),
-        };
-        match (coding, c.output.lossless) {
-            ("ht", true) => codec::encode_htj2k(
-                view,
-                &codec::Htj2kEncodeOptions::default().with_decomposition_levels(levels),
-            ),
-            ("ht", false) => {
-                codec::encode_htj2k_lossy(view, &codec::Htj2kLossyEncodeOptions::new(rate))
-            }
-            _ => codec::encode(
-                view,
-                &codec::EncodeOptions::default()
-                    .with_format(codec::OutputFormat::J2kCodestream)
-                    .with_decomposition_levels(levels)
-                    .with_transform(if c.output.lossless {
-                        codec::WaveletTransform::Reversible53
-                    } else {
-                        codec::WaveletTransform::Irreversible97
-                    })
-                    .with_quality(if c.output.lossless {
-                        codec::EncodeQuality::Lossless
-                    } else {
-                        codec::EncodeQuality::TargetRate {
-                            bits_per_pixel: rate,
-                        }
-                    }),
-            ),
-        }
-        .map_err(error)
-    };
+    let encode = || encode(&input, c, &info, coding, levels, rate);
     let mut digests = vec![];
     let mut result = {
         if c.operation == Operation::Encode {
@@ -1168,6 +1298,21 @@ fn main() {
             let case = serde_json::from_slice(&std::fs::read(&args[1]).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
             let summary = export_reference(&case, std::path::Path::new(&args[2]))?;
+            println!("{summary}");
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    } else if args.first().is_some_and(|arg| arg == "--export-ht") {
+        let result = (|| -> Result<()> {
+            if args.len() != 3 {
+                return Err("usage: worker --export-ht CASE NEW_CODESTREAM".into());
+            }
+            let case = serde_json::from_slice(&std::fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let summary = export_ht(&case, std::path::Path::new(&args[2]))?;
             println!("{summary}");
             Ok(())
         })();
