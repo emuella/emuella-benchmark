@@ -74,6 +74,7 @@ pixel payloads or secrets.
 [Engine-route discovery gap probe](docs/engine-route-gap-probe.md) compares routed decodes with the forced general path on realistic inputs; discovery evidence only.
 [Engine-route retirement register](docs/engine-route-retirement.md) freezes the prepared-family confirmation endpoints under decision 0007; a protocol declaration with no observation.
 [R11 retirement register](docs/engine-route-p5-retirement.md) freezes the `owned-baseline` confirmation endpoints under decision 0007; a protocol declaration with no observation.
+[HT retirement register](docs/engine-route-p6-retirement.md) freezes the HT route (R7, R8 and R14) confirmation endpoints under decision 0007; a protocol declaration with no observation.
 [RarePlanes calibration](docs/rareplanes-calibration.md) describes the bounded
 full-location real-scene probe.
 

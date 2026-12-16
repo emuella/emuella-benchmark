@@ -10,10 +10,10 @@ for `fixed_pair.py run`. `verify` checks that a retained fixed-pair output ran
 exactly the frozen register. Neither command changes, copies or publishes a
 store file.
 
-Two registers are committed: P4's, for the prepared-family routes R12, R20
-and R23 (the default), and P5's, for R11 (`owned-baseline`), selected with
-`--register`. P5's one derivative reference is P4's region reference, read in
-place; it generates none.
+Three registers are committed: P4's, for the prepared-family routes R12, R20
+and R23 (the default), and, selected with `--register`, P5's, for R11
+(`owned-baseline`), and P6's, for the HT routes R7, R8 and R14. P5's one
+derivative reference is P4's region reference, read in place; it generates none.
 
 `references` generates the register's derivative references, the region and
 reduced outputs that no approved product holds, as new files in one new child
@@ -28,6 +28,11 @@ over the general Part 1 path's 64 Mi samples, and their region references as
 one new child of the artefacts root (settled decision 22: generated without
 external input, local, never published). It needs a worker built at codec
 `a143253`, the last revision that serves such a component.
+
+`ht` writes the P6 register's HT streams, the source crops they encode and
+the general path's references for its lossy requests, as one new child of
+`rareplanes-expanded-v1` under the same settled decision 17. The licence notice
+and attribution are written first. It needs a worker built from codec `main`.
 """
 import argparse
 import hashlib
@@ -46,6 +51,7 @@ SPEC.loader.exec_module(fixed_pair)
 ROOT = Path(__file__).resolve().parents[1]
 P4 = ROOT / "docs/evidence/engine-route-p4-retirement-register.json"
 P5 = ROOT / "docs/evidence/engine-route-p5-retirement-register.json"
+P6 = ROOT / "docs/evidence/engine-route-p6-retirement-register.json"
 # The one new child of the approved store that holds the derivative references.
 DERIVED = "rareplanes-expanded-v1/engine-route-p4-partial-references-v2"
 # The store's retained CC BY-SA 4.0 notice, as its rights review recorded it.
@@ -57,6 +63,11 @@ LINEAGE_SCHEMA = "emuella-derivative-reference-lineage/v1"
 # The one new child of the artefacts root that holds the project-authored inputs.
 GENERATED = "engine-route-p4-above-cap-v1"
 GENERATED_SCHEMA = "emuella-generated-input-lineage/v1"
+# The one new child of the approved store that holds P6's HT derivatives.
+HT = "rareplanes-expanded-v1/engine-route-p6-ht-v1"
+HT_SCHEMA = "emuella-ht-derivative-lineage/v1"
+# A lossy stream whose decode is further than this from its source is refused.
+HT_SOURCE_FLOOR_DB = 30.0
 
 
 def sha256_file(path):
@@ -192,6 +203,28 @@ def export(worker, mode, case, *paths):
     return json.loads(result.stdout)
 
 
+def store_notice(testdata):
+    """The approved store's licence notice, after checking its identity."""
+    notice = testdata / NOTICE
+    if sha256_file(notice) != NOTICE_SHA256:
+        raise ValueError(f"the store's licence notice differs from {NOTICE_SHA256}")
+    return notice
+
+
+def new_child(child, notice, modifications):
+    """Create a derivative child, with its licence notice and attribution first."""
+    child.mkdir()
+    shutil.copyfile(notice, child / "LICENSE.txt")
+    if sha256_file(child / "LICENSE.txt") != NOTICE_SHA256:
+        raise RuntimeError("copied licence notice differs from the store's")
+    with open(child / "ATTRIBUTION.md", "x") as handle:
+        handle.write(
+            f"RarePlanes Dataset, June 2020: {ATTRIBUTION}.\n"
+            "CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/\n"
+            f"Modifications: {modifications}. lineage.json retains source, build and request "
+            "identities. Local use only; not for publication or redistribution.\n")
+
+
 def references(testdata, build, path=P4):
     """Generate the register's derivative references into their new child.
 
@@ -208,12 +241,11 @@ def references(testdata, build, path=P4):
     requests = derived(protocol)
     if not requests:
         raise ValueError("the register declares no derivative reference")
-    notice = testdata / NOTICE
-    if sha256_file(notice) != NOTICE_SHA256:
-        raise ValueError(f"the store's licence notice differs from {NOTICE_SHA256}")
+    notice = store_notice(testdata)
     worker, generator = codec_build(build)
     child = testdata / DERIVED
-    child.mkdir()
+    new_child(child, notice, "region and reduced-resolution decodes of lossless JPEG 2000 "
+              "derivatives of the prepared-final raw products, as raw packed interleaved samples")
     records, failures = [], []
     for store_path, case in requests.items():
         case = json.loads(json.dumps(case))
@@ -247,16 +279,6 @@ def references(testdata, build, path=P4):
             failures.append(f"routed decode_partial differs from {store_path}")
         if source_crop is not None and not source_crop["identical"]:
             failures.append(f"approved whole-image crop differs from {store_path}")
-    shutil.copyfile(notice, child / "LICENSE.txt")
-    if sha256_file(child / "LICENSE.txt") != NOTICE_SHA256:
-        raise RuntimeError("copied licence notice differs from the store's")
-    (child / "ATTRIBUTION.md").write_text(
-        f"RarePlanes Dataset, June 2020: {ATTRIBUTION}.\n"
-        "CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/\n"
-        "Modifications: region and reduced-resolution decodes of lossless JPEG 2000 "
-        "derivatives of the prepared-final raw products, as raw packed interleaved "
-        "samples. lineage.json retains source, build and request identities. Local "
-        "use only; not for publication or redistribution.\n")
     fixed_pair.write_new(child / "lineage.json", dict(
         schema=LINEAGE_SCHEMA, attribution=ATTRIBUTION, licence="CC BY-SA 4.0",
         notice_sha256=NOTICE_SHA256, authority="engine-route consolidation plan, "
@@ -267,6 +289,159 @@ def references(testdata, build, path=P4):
     if failures:
         raise RuntimeError("; ".join(failures))
     return records
+
+
+def ht_streams(protocol):
+    """Each HT derivative stream path with its asset and image, in order.
+
+    The asset's provenance is the stream's whole recipe, in strings: the
+    approved `source`, its `source_sha256` and `source_size` (`WIDTHxHEIGHT`),
+    an optional `source_crop` (`X,Y,WIDTH,HEIGHT`), the `decomposition_levels`
+    and, for a lossy stream, the `target_bpp`.
+    """
+    streams = {}
+    for endpoint in protocol["endpoints"]:
+        asset = endpoint["input"]
+        store_path = asset.get("provenance", {}).get("store_path", "")
+        if not store_path.startswith(HT + "/"):
+            continue
+        stream = dict(asset=asset, image=endpoint["image"])
+        if streams.setdefault(store_path, stream) != stream:
+            raise ValueError(f"endpoints declare different streams at {store_path}")
+    return streams
+
+
+def ht_crop_path(provenance):
+    """The store path of a recipe's source crop in the HT child, or none."""
+    if "source_crop" not in provenance:
+        return None
+    x, y, width, height = provenance["source_crop"].split(",")
+    source = Path(provenance["source"])
+    return f"{HT}/{source.parent.name}-{source.stem}-crop-{x}-{y}-{width}x{height}.raw"
+
+
+def ht_references(protocol):
+    """Each lossy HT reference path with its asset and the one request it answers.
+
+    A window sequence over the whole image delivers the whole-image output, so
+    it shares that request's reference; a region or reduced request keeps the
+    component selection that the endpoint makes.
+    """
+    references = {}
+    for endpoint in protocol["endpoints"]:
+        asset = endpoint["reference"]
+        store_path = asset.get("provenance", {}).get("store_path", "")
+        if not store_path.startswith(HT + "/") or endpoint["output"]["lossless"]:
+            continue
+        case = request(endpoint)
+        partial = case["output"]["region"] is not None or case["output"]["reduction"] != 0
+        case["settings"] = {key: value for key, value in case["settings"].items()
+                            if key == "coding" or (partial and key == "planar_component")}
+        if references.setdefault(store_path, case) != case:
+            raise ValueError(f"endpoints sharing {store_path} request different outputs")
+    return references
+
+
+def ht_source(testdata, provenance):
+    """The recipe's approved source bytes, checked against their identity."""
+    approved = (testdata / provenance["source"]).read_bytes()
+    if fixed_pair.sha256(approved) != provenance["source_sha256"]:
+        raise ValueError(f"store file differs from its frozen identity: {provenance['source']}")
+    return approved
+
+
+def ht(testdata, build, path=P6):
+    """Generate the register's HT streams, source crops and lossy references.
+
+    `build` is a `build-workers.py` output directory for codec `main`. The
+    child must not exist; the store's licence notice and the attribution are
+    its first files. Every approved source is checked before the child is made.
+    The worker refuses a lossless stream that does not decode to its source.
+    The lineage records the source, build and request identities and the route
+    of each routed decode. A digest that differs from the frozen register, or a
+    routed decode that differs from its reference, raises after the lineage is
+    written, so the evidence stays beside the files.
+    """
+    protocol = load_frozen(path)
+    testdata = Path(testdata)
+    streams, requests = ht_streams(protocol), ht_references(protocol)
+    if not streams:
+        raise ValueError("the register declares no HT derivative stream")
+    notice = store_notice(testdata)
+    for stream in streams.values():
+        ht_source(testdata, stream["asset"]["provenance"])
+    worker, generator = codec_build(build)
+    child = testdata / HT
+    new_child(child, notice, "crops of the prepared-final raw products, lossless and lossy "
+              "HTJ2K encodings of those products and crops, and whole-image, region and "
+              "reduced-resolution decodes of the lossy encodings, as raw packed interleaved "
+              "samples")
+    frozen = {asset["provenance"]["store_path"]: asset["sha256"] for asset in assets(protocol)}
+    crops, encoded, records, failures = {}, [], [], []
+
+    def check(store_path, digest):
+        if sha256_file(testdata / store_path) != digest:
+            raise RuntimeError(f"written file differs from its export: {store_path}")
+        if frozen.get(store_path, digest) != digest:
+            failures.append(f"generated file differs from its frozen identity: {store_path}")
+
+    for store_path, stream in streams.items():
+        provenance, image = stream["asset"]["provenance"], stream["image"]
+        source, digest = provenance["source"], provenance["source_sha256"]
+        cropped = ht_crop_path(provenance)
+        if cropped is not None:
+            if cropped not in crops:
+                width, height = map(int, provenance["source_size"].split("x"))
+                region = dict(zip(("x", "y", "width", "height"),
+                                  map(int, provenance["source_crop"].split(",")), strict=True))
+                samples = crop(ht_source(testdata, provenance),
+                               dict(image, width=width, height=height), region)
+                with open(testdata / cropped, "xb") as handle:
+                    handle.write(samples)
+                crops[cropped] = dict(store_path=cropped, sha256=fixed_pair.sha256(samples),
+                                      bytes=len(samples), region=region, image=image,
+                                      source=dict(store_path=source, sha256=digest))
+                check(cropped, crops[cropped]["sha256"])
+            source, digest = cropped, crops[cropped]["sha256"]
+        settings = dict(coding="ht", decomposition_levels=int(provenance["decomposition_levels"]))
+        lossless = "target_bpp" not in provenance
+        if not lossless:
+            settings["target_bpp"] = float(provenance["target_bpp"])
+        summary = export(worker, "--export-ht", dict(
+            id=Path(store_path).stem, operation="encode", threads=1, image=image,
+            input=dict(path=str(testdata / source), sha256=digest), reference=None,
+            settings=settings, output=dict(
+                colour="native", container="j2k", layout="interleaved", image=image,
+                lossless=lossless, reduction=0, region=None,
+                minimum_psnr_db=None if lossless else HT_SOURCE_FLOOR_DB)),
+            testdata / store_path)
+        check(store_path, summary["sha256"])
+        encoded.append(dict(summary, store_path=store_path, settings=settings, image=image,
+                            encoder_input=dict(store_path=source, sha256=digest)))
+    written = {record["store_path"]: record["sha256"] for record in encoded}
+    for store_path, case in requests.items():
+        stream = case["input"]["provenance"]["store_path"]
+        case = dict(case, id=Path(store_path).stem, threads=1, reference=None,
+                    input=dict(path=str(testdata / stream), sha256=written[stream]))
+        summary = export(worker, "--export-reference", case, testdata / store_path)
+        check(store_path, summary["sha256"])
+        records.append(dict(
+            summary, store_path=store_path, settings=case["settings"],
+            input=dict(store_path=stream, sha256=written[stream]),
+            region=case["output"]["region"], reduction=case["output"]["reduction"],
+            image=case["output"]["image"]))
+        if not summary["routed_identical"]:
+            failures.append(f"routed decode differs from {store_path}")
+    lineage = dict(
+        schema=HT_SCHEMA, attribution=ATTRIBUTION, licence="CC BY-SA 4.0",
+        notice_sha256=NOTICE_SHA256, authority="engine-route consolidation plan, "
+        "settled decision 17: local derivatives under rareplanes-expanded-v1, never published",
+        register=protocol["name"], generator=generator, crops=list(crops.values()),
+        streams=encoded, references=records)
+    fixed_pair.write_new(child / "lineage.json", lineage)
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    return lineage
 
 
 def generated(protocol):
@@ -334,8 +509,8 @@ def generate(testdata, build, path=P4):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--register", type=Path, default=P4,
-                        help="the frozen register (default: the P4 register; P5's is "
-                        "docs/evidence/engine-route-p5-retirement-register.json)")
+                        help="the frozen register (default: the P4 register; P5's and P6's "
+                        "are docs/evidence/engine-route-p{5,6}-retirement-register.json)")
     commands = parser.add_subparsers(dest="command", required=True)
     bind = commands.add_parser("declare", help="write the runnable declaration")
     bind.add_argument("--testdata", type=Path, required=True,
@@ -345,7 +520,8 @@ def main():
     check.add_argument("output", type=Path)
     for name, summary, codec in (
             ("references", "generate the derivative references", "main"),
-            ("generate", "generate the project-authored inputs", "a143253")):
+            ("generate", "generate the project-authored inputs", "a143253"),
+            ("ht", "generate the HT streams and references", "main")):
         writer = commands.add_parser(name, help=summary)
         writer.add_argument("--testdata", type=Path, required=True,
                             help="the testdata artefacts root holding the approved stores")
@@ -361,6 +537,13 @@ def main():
         for record in generate(args.testdata, args.build, args.register):
             print(json.dumps({key: record[key] for key in (
                 "stream", "reference", "layout", "scene_identical")}))
+    elif args.command == "ht":
+        lineage = ht(args.testdata, args.build, args.register)
+        for key in ("crops", "streams", "references"):
+            for record in lineage[key]:
+                print(json.dumps({name: record[name] for name in (
+                    "store_path", "sha256", "bytes", "source_exact", "source_psnr_db",
+                    "routed_route", "routed_identical") if name in record}))
     elif args.command == "declare":
         protocol = declare(args.testdata, args.register)
         fixed_pair.write_new(args.output, protocol)

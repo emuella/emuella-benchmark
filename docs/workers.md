@@ -195,6 +195,14 @@ reaches a codec's layer-limited dispatch; the declared output and reference
 must be those of the limited decode. Any other access, and an encode, reject
 it as `unsupported`; a malformed value fails the batch.
 
+A one-component image also accepts `planar_component`, whose only value is the
+integer 0. The worker then selects component zero in planar storage, as a
+single-band block reader does, for a region or reduced `decode` and for every
+window of `workspace_window_sequence`, including the route diagnostics below.
+The delivered samples are the same, but only this request shape reaches the
+codec's profile-scoped partial route for irreversible HT. Every other use is
+`unsupported`; a malformed value fails the batch.
+
 Every successful Emuella decode response records
 `diagnostics.decode_output`: the access, the SHA-256 of the decoded output, the
 number of outputs it covers and `headline_verified`. All warm-up and measured
@@ -214,24 +222,41 @@ sides of a pair. It identifies decoded samples that the response never carries.
 ### Derivative partial references
 
 `emuella-worker --export-reference CASE NEW_REFERENCE` writes the reference
-that a region or reduced `decode` endpoint compares against, when no approved
-product holds one. `CASE` is a JSON decode case in the request's case form; the
-worker validates it as a lossless decode of a declared input with no
-reference, native colour, a `j2k` container, `classic` coding, the `decode`
-access, no other setting and a region or a reduction. It refuses any other case
-before it writes. The worker checks the input as a batch does (codestream
+that a `decode` endpoint compares against, when no approved product holds one.
+`CASE` is a JSON decode case in the request's case form; the worker validates
+it as a decode of a declared input with no reference, native colour, a `j2k`
+container, the `decode` access and one of two requests: a lossless `classic`
+region or reduction, or a lossy `ht` decode of the whole image, a region or a
+reduction, optionally with `planar_component`. It refuses any other case before
+it writes. The worker checks the input as a batch does (codestream
 validation, the declared geometry and the coding), then decodes the request
-through `SourceDecoder`, which serves every partial request on the general
+through `SourceDecoder`, which serves every request on the general
 Part 1 path alone and never through a profile-scoped route, and checks the
-declared output geometry. It also runs the routed `decode_partial` of the same
-request, whose output is compared and discarded. It then creates
+declared output geometry. It also runs the routed `decode` or `decode_partial`
+of the same request, whose output is compared and discarded. It then creates
 `NEW_REFERENCE` exclusively, leaving any existing path untouched, writes the
 general path's output and prints one JSON summary: the reference's SHA-256 and
 size, the general path, the route that the routed call took and whether its
 output is identical. A routed mismatch is reported, not refused, so the
 caller decides; the reference is always the general path's output.
-[`retirement_register.py references`](engine-route-retirement.md) drives this
-entry point for the retirement register; it is not part of a timed batch.
+[`retirement_register.py references`](engine-route-retirement.md) and
+[`retirement_register.py ht`](engine-route-p6-retirement.md) drive this entry
+point for the retirement registers; it is not part of a timed batch.
+
+### Derivative HT inputs
+
+`emuella-worker --export-ht CASE NEW_CODESTREAM` writes the HT codestream of one
+`ht` encode case, when no approved product holds one. `CASE` is a JSON encode
+case in the request's case form, with no reference, `decomposition_levels` and,
+for a lossy stream, `target_bpp`, as an encode batch declares them. The worker
+refuses any other case before it writes. It checks the source's declared
+SHA-256, encodes it, decodes the stream with the headline `decode` and compares
+the result with the source: a lossless stream must reproduce it exactly, and a
+lossy one must reach the case's `minimum_psnr_db`. It then creates
+`NEW_CODESTREAM` exclusively and prints one JSON summary: the stream's SHA-256
+and size, whether it is exact, its PSNR and the route of the checking decode.
+[`retirement_register.py ht`](engine-route-p6-retirement.md) drives this entry
+point; it is not part of a timed batch.
 
 ### Generated inputs
 
