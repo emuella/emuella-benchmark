@@ -422,7 +422,11 @@ class BindingP6(BindingP5):
 # names for the case's id and reports them as the worker does.
 FAKE_WORKER = """#!/usr/bin/env python3
 import hashlib, json, os, sys
+from pathlib import Path
 assert sys.argv[1] == '--export-reference'
+# The child's notice and attribution come before any reference.
+child = Path(sys.argv[3]).parent
+assert (child / 'LICENSE.txt').exists() and (child / 'ATTRIBUTION.md').exists()
 case = json.load(open(sys.argv[2]))
 assert case['reference'] is None and case['threads'] == 1
 assert open(case['input']['path'], 'rb').read()

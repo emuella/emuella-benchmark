@@ -41,10 +41,11 @@ fn max_quality_layers(c: &Case) -> Result<Option<u16>> {
 }
 /// Whether the case requests component zero in planar storage, as a
 /// single-band block reader does: the setting `planar_component` with the value
-/// 0. Only such a request reaches the codec's profile-scoped partial route for
-/// irreversible HT (R14). It selects the one component of a one-component image
-/// for a region or reduced `decode` and for `workspace_window_sequence`; every
-/// other use is refused as unsupported.
+/// 0. Before codec `85fc6c0` only such a request reached the codec's
+/// profile-scoped partial route for irreversible HT (R14); the general path now
+/// serves it with the same samples. It selects the one component of a
+/// one-component image for a region or reduced `decode` and for
+/// `workspace_window_sequence`; every other use is refused as unsupported.
 fn planar_component(c: &Case) -> Result<bool> {
     let Some(value) = c.settings.get("planar_component") else {
         return Ok(false);
@@ -627,7 +628,8 @@ fn headline_with_route(
 /// recorded digest. A non-default access reports no route of its own: these
 /// name the route of the equivalent headline or window `decode_partial`.
 /// Planar `decode_into` also reports the bytes its reusable workspace retains
-/// after one call, which only the direct selective Part 1 component route uses.
+/// after one call, which only a component request decoded on the general Part 1
+/// path uses.
 fn routes(
     stream: &[u8],
     c: &Case,

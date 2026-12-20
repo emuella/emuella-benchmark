@@ -160,26 +160,32 @@ the prepared source.
 The harness's own verdicts were: improved at 8 workers for planar
 `decode_into`, both walks, the window sequence and the region (each by 82
 to 85 per cent), and the PAN16 decode at 8 workers and the Vegas window
-sequence at both budgets (by 7 to 15 per cent); regressed at 1 worker for the source walk (+11.2 per cent)
-and the window sequence (+9.7 per cent); and equivalent or inconclusive
-elsewhere. These verdicts are discovery observations, not acceptance.
+sequence at both budgets (by 7 to 15 per cent); regressed at 1 worker for
+the source walk (+11.2 per cent) and the window sequence (+9.7 per cent);
+and equivalent or inconclusive elsewhere. These verdicts are discovery
+observations, not acceptance.
 
 ### Gap summary
 
 - At 1 worker the general path is within about 4 per cent of every routed
-  decode except the window sequence (+9.7 per cent) and the two walks (+9.4
-  and +11.2 per cent). The walk figures are upper bounds, because the probe
-  still prepares each plan with the prepared engine.
+  decode except the window sequence (+9.7 per cent) and the two walks. The
+  indexed walk's +9.4 per cent is the harness's mean; its median, in the
+  table, is +9.7 per cent. The source walk's is +11.2 per cent. The walk
+  figures are upper bounds, because the probe still prepares each plan with
+  the prepared engine.
 - At 8 workers the routed baselines for R12, R20's window sequence and
   region, and R23's walks barely move from their 1-worker times; the
   general path's parallel decode is five to seven times faster on each.
-- R11's whole-image decodes are within 4 per cent at 1 worker; at 8 the
-  general path is 12 per cent faster on PAN16 and level on RGB8. R20's
-  reduction is level at both budgets.
+- R11's whole-image decodes at 1 worker have medians +2.3 per cent (PAN16)
+  and +4.3 per cent (RGB8) on the probe; at 8 the general path is 12 per
+  cent faster on PAN16 and level on RGB8. R20's reduction is level at 1
+  worker and about 5 per cent faster at 8, which the harness found
+  inconclusive.
 - The probe's peak RSS is 17 to 41 MiB higher on the whole-image RGB8 decode,
   the region, the reduction and the 1-worker PAN16 decode, and 25 MiB lower
   on the 8-worker PAN16 decode. Elsewhere it is within 4 MiB of the
   baseline.
 - The Vegas HT controls take the general route on both builds. Their window
-  sequence is faster on the probe, whose window sequence writes straight into
-  the caller's window; no HT endpoint reaches R7, R8 or R14.
+  sequence is faster on the probe. The probe's window sequence writes
+  straight into the caller's window, which may explain it, but that
+  mechanism is inferred, not measured. No HT endpoint reaches R7, R8 or R14.
