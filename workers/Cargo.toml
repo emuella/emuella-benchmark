@@ -27,9 +27,9 @@ debug = "line-tables-only"
 
 [dependencies]
 emuella-benchmark = { path = ".." }
-emuella-j2k = { git = "https://github.com/emuella/emuella-j2k", rev = "9e3490e0239dbd520eba409543cd564d75a6cb3c", features = ["parallel"], optional = true }
-emuella-j2k-codestream = { git = "https://github.com/emuella/emuella-j2k", rev = "9e3490e0239dbd520eba409543cd564d75a6cb3c", features = ["parallel"], optional = true }
-emuella-j2k-core = { git = "https://github.com/emuella/emuella-j2k", rev = "9e3490e0239dbd520eba409543cd564d75a6cb3c", optional = true }
+emuella-j2k = { git = "https://github.com/emuella/emuella-j2k", rev = "fcc254a54b9f1ca580c66c44a7a076cd952b7205", features = ["parallel"], optional = true }
+emuella-j2k-codestream = { git = "https://github.com/emuella/emuella-j2k", rev = "fcc254a54b9f1ca580c66c44a7a076cd952b7205", features = ["parallel"], optional = true }
+emuella-j2k-core = { git = "https://github.com/emuella/emuella-j2k", rev = "fcc254a54b9f1ca580c66c44a7a076cd952b7205", optional = true }
 rayon = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 serde_json = "1"
