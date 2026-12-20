@@ -490,8 +490,25 @@ digests as its `package_sha256` and `policy_sha256`, `LoadState` must
 be `not-found`, and the installed `inspect` must pass, or fail only on the cause
 that refused the start (such as the systemd release, before a reviewed repair is
 installed). In that case the reviewed revision's unprivileged `inspect` must
-pass, and its snapshot should equal the last verified lease's `before` snapshot
-in that lease's `journal.json`.
+pass, and its snapshot must equal the last verified lease's `before` snapshot
+in that lease's `journal.json`. Compare them with this command, replacing
+`LAST-LEASE-UUID` with that lease's identity; it prints `snapshot matches`
+only when they are equal:
+
+```sh
+/usr/bin/python3 -I /absolute/reviewed-checkout/scripts/measurement_reservation.py inspect | \
+  /usr/bin/python3 -I -c 'import json, sys
+current = json.load(sys.stdin)
+with open(sys.argv[1]) as journal:
+    before = json.load(journal)["before"]
+if current != before:
+    sys.exit("snapshot differs from the last verified lease: stop")
+print("snapshot matches")' /var/lib/emuella-measurement/leases/LAST-LEASE-UUID/journal.json
+```
+
+If it reports a difference or any error, stop: the host is not in the state
+that lease restored, and clearing the record is an administrator's diagnosis,
+not this procedure.
 Without a lease directory there is no journal, helper copy, unit or host write
 to restore. If the lease directory exists, the record is not orphaned: recover
 that lease through `stop` and `verify`, or under the journal, never by this
@@ -502,10 +519,14 @@ confirm the gateway sees no current lease:
 
 ```sh
 test ! -e /var/lib/emuella-measurement/orphaned-intent-LEASE-UUID.json && \
-  sudo mv -T /var/lib/emuella-measurement/current.json \
-    /var/lib/emuella-measurement/orphaned-intent-LEASE-UUID.json
+  sudo mv -T --no-clobber /var/lib/emuella-measurement/current.json \
+    /var/lib/emuella-measurement/orphaned-intent-LEASE-UUID.json && \
+  test ! -e /var/lib/emuella-measurement/current.json
 sudo -n /usr/local/libexec/emuella-measurement/measurement_launcher.py status
 ```
+
+`--no-clobber` keeps an existing retained record if one appears after the
+test, and the final `test` confirms that the record moved.
 
 `status` reports `state: "unused"`. The next `start` takes a fresh UUID and never
 reuses the retained identity. Earlier leases' directories and receipts stay in

@@ -107,8 +107,14 @@ and `bit_identity` per endpoint, from the `diagnostics.decode_output` digest of
 every batch on both sides. An endpoint without a digest in every batch has no
 receipt. `incomplete_batches` counts, per side and endpoint, each harness status
 other than `ok`, with both sides always present; it is the record the helper
-reads as `evidence["incomplete_batches"]`. The reasons name a timed-out side
-apart from a side whose batches failed, crashed or were otherwise invalid. The
+reads as `evidence["incomplete_batches"]`. `headline_verified_differences`
+lists each endpoint whose sides both carry `decode_output` records but report
+different `headline_verified` values, with each side's distinct values (an
+absent value as `null`): one side's headline `decode` succeeded where the
+other's was refused, which bit identity of the measured outputs does not show.
+It is a report for the caller's retirement test and decides no disposition.
+The reasons name a timed-out side apart from a side whose batches failed,
+crashed or were otherwise invalid. The
 disposition is `eligible_for_review`, `ineligible` (a failed attempt: differing
 output, a candidate-side incomplete batch, the time or memory rule not met, or
 an undefined interval), `blocked` (not an attempt: missing or invalid evidence,

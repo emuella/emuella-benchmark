@@ -197,6 +197,38 @@ class Assessment(unittest.TestCase):
         self.assertEqual(result['disposition'], 'blocked')
         self.assertNotIn('one', result['evidence']['bit_identity'])
 
+    def test_a_headline_verification_difference_is_reported_without_deciding(self):
+        protocol = declaration()
+        verified = runs(fp.experiment(protocol))
+        for run in verified:
+            for b in run['batches']:
+                b['response']['diagnostics']['decode_output']['headline_verified'] = True
+        self.assertEqual(self.retain(protocol, verified)['headline_verified_differences'], {})
+
+        def candidate(record):
+            changed = copy.deepcopy(verified)
+            for b in changed[1]['batches']:
+                if b['case_id'] == 'eight':
+                    b['response']['diagnostics'] = record(
+                        b['response']['diagnostics']['decode_output'])
+            return self.retain(protocol, changed)
+
+        refused = candidate(lambda output: {'decode_output': dict(
+            output, headline_verified=False, headline_refusal='refused')})
+        self.assertEqual(refused['headline_verified_differences'],
+                         {'eight': {'baseline': [True], 'candidate': [False]}})
+        # The report changes neither the receipts nor the disposition.
+        self.assertEqual(refused['evidence']['bit_identity'], {'one': 'pass', 'eight': 'pass'})
+        self.assertEqual(refused['disposition'], 'eligible_for_review', refused['reasons'])
+        unreported = candidate(lambda output: {'decode_output': dict(sha256=output['sha256'])})
+        self.assertEqual(unreported['headline_verified_differences'],
+                         {'eight': {'baseline': [True], 'candidate': [None]}})
+        # A side without any decode output record has no headline value to
+        # compare; its missing receipt already blocks the assessment.
+        absent = candidate(lambda output: {})
+        self.assertEqual(absent['headline_verified_differences'], {})
+        self.assertEqual(absent['disposition'], 'blocked')
+
     def test_candidate_incomplete_batch_is_a_failed_attempt(self):
         protocol = declaration()
         design = fp.experiment(protocol)

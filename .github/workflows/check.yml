@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: emuella/emuella-j2k
-          ref: 818fd2972e65bb21e34a5153a8ebd8f01b30cf9f
+          ref: 9e3490e0239dbd520eba409543cd564d75a6cb3c
           path: codec
       - name: Trust the checked-out repositories in the job container
         run: |

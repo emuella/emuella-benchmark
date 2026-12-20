@@ -318,9 +318,9 @@ fn diagnostics_name_the_headline_and_first_window_routes() {
 }
 
 #[test]
-fn planar_decode_into_reaches_the_direct_component_route() {
-    // Only the direct selective Part 1 component route uses the reusable
-    // workspace, so retained bytes show that a planar target reached it.
+fn planar_decode_into_keeps_the_general_path_workspace() {
+    // Only a component request decoded on the general Part 1 path uses the
+    // reusable workspace, so retained bytes show that a planar target took it.
     for (components, precision) in [(1, 8), (3, 16)] {
         let temp = tempfile::tempdir().unwrap();
         let base = classic(temp.path(), components, precision);
@@ -705,8 +705,8 @@ fn reference_export_refuses_other_cases_and_existing_paths() {
     }
 }
 
-/// A lossy HT stream of one unsigned 16-bit component, the shape the codec's
-/// profile-scoped irreversible HT partial route admits, as an encode case.
+/// An HT encode case of the authored samples, with `settings` as an encode
+/// batch declares them; `target_bpp` makes it lossy.
 fn ht_encode(dir: &Path, components: u16, precision: u8, settings: serde_json::Value) -> Case {
     let raw = samples(components, precision);
     let mut c = case(dir, b"", &raw, components, precision, "ht", true);
@@ -755,32 +755,16 @@ fn observed_route(response: &WorkerResponse, key: &str) -> serde_json::Value {
 }
 
 #[test]
-fn exported_ht_streams_decode_through_their_native_routes() {
-    for (components, precision, settings, route) in [
-        (
-            1,
-            16,
-            json!({"decomposition_levels": 0}),
-            "ht-lossless-native",
-        ),
-        (
-            3,
-            8,
-            json!({"decomposition_levels": 1}),
-            "ht-lossless-native",
-        ),
-        (
-            1,
-            16,
-            json!({"decomposition_levels": 2, "target_bpp": 8.0}),
-            "ht-lossy-full",
-        ),
-        (
-            3,
-            8,
-            json!({"decomposition_levels": 2, "target_bpp": 6.0}),
-            "ht-lossy-full",
-        ),
+fn exported_ht_streams_decode_through_the_general_path() {
+    // Before codec `85fc6c0` the lossless streams took `ht-lossless-native`
+    // and the lossy ones `ht-lossy-full`; the general path now serves every
+    // one with the same samples.
+    let route = "general-part1";
+    for (components, precision, settings) in [
+        (1, 16, json!({"decomposition_levels": 0})),
+        (3, 8, json!({"decomposition_levels": 1})),
+        (1, 16, json!({"decomposition_levels": 2, "target_bpp": 8.0})),
+        (3, 8, json!({"decomposition_levels": 2, "target_bpp": 6.0})),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let encode = ht_encode(temp.path(), components, precision, settings);
@@ -806,7 +790,9 @@ fn exported_ht_streams_decode_through_their_native_routes() {
 }
 
 #[test]
-fn a_planar_component_reaches_the_lossy_ht_partial_route() {
+fn a_planar_component_serves_the_same_lossy_ht_partial_output() {
+    // Before codec `85fc6c0` only the planar request reached `ht-lossy-partial`
+    // (R14); the general path now serves both forms with the same samples.
     let temp = tempfile::tempdir().unwrap();
     let settings = json!({"decomposition_levels": 2, "target_bpp": 8.0});
     let whole = ht_decode(temp.path(), &ht_encode(temp.path(), 1, 16, settings));
@@ -845,11 +831,12 @@ fn a_planar_component_reaches_the_lossy_ht_partial_route() {
         assert_eq!(summary["routed_identical"], json!(true), "{name}");
         c.reference = Some(asset(temp.path(), "kept.raw", &fs::read(&path).unwrap()));
         c.output.minimum_psnr_db = Some(200.0);
-        // Without the setting, the same output comes from another route.
         let other = invoke_with(temp.path(), c.clone(), true);
-        assert_ne!(
+        assert_eq!(other.status, WorkerStatus::Ok, "{:?}", other.message);
+        assert!(other.correctness.as_ref().unwrap().exact, "{name}");
+        assert_eq!(
             observed_route(&other, key),
-            json!("ht-lossy-partial"),
+            json!("general-part1"),
             "{name}"
         );
         c.settings.insert("planar_component".into(), json!(0));
@@ -858,7 +845,7 @@ fn a_planar_component_reaches_the_lossy_ht_partial_route() {
         assert!(response.correctness.as_ref().unwrap().exact, "{name}");
         assert_eq!(
             observed_route(&response, key),
-            json!("ht-lossy-partial"),
+            json!("general-part1"),
             "{name}"
         );
         assert_eq!(

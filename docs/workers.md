@@ -82,7 +82,7 @@ potential credentials. These logs and environment values are local build
 evidence and may contain machine paths; do not publish them verbatim.
 
 The default Emuella source is revision
-`818fd2972e65bb21e34a5153a8ebd8f01b30cf9f`. Every operation, diagnostic
+`9e3490e0239dbd520eba409543cd564d75a6cb3c`. Every operation, diagnostic
 included, uses the explicit public `emuella_j2k` facade and its option builders.
 The codestream crate stays pinned to the same revision for the eight-band
 profile and the classic comparison worker.
@@ -183,8 +183,9 @@ which prepares each block read from the source with no index. `decode_into` and
 `decode_into_planar` size their target with `decode_shape` once outside timing
 and receive freshly zeroed caller storage before each sample, also outside
 timing; the decode call alone is timed. A planar request for whole components
-is the one `decode_into` admits to the direct selective component route (R12);
-interleaved storage takes the general direct write. Both are whole-image only,
+is the one `decode_into` admitted to the direct selective component route (R12)
+before codec `2d528c3`; the general path now writes both planar and interleaved
+storage directly. Both are whole-image only,
 and every access other than `decode` rejects reductions. A missing, misplaced or unaligned access setting is
 `unsupported`; a malformed `window` value fails the batch.
 
@@ -199,9 +200,10 @@ A one-component image also accepts `planar_component`, whose only value is the
 integer 0. The worker then selects component zero in planar storage, as a
 single-band block reader does, for a region or reduced `decode` and for every
 window of `workspace_window_sequence`, including the route diagnostics below.
-The delivered samples are the same, but only this request shape reaches the
-codec's profile-scoped partial route for irreversible HT. Every other use is
-`unsupported`; a malformed value fails the batch.
+The delivered samples are the same. Before codec `85fc6c0` only this request
+shape reached the codec's profile-scoped partial route for irreversible HT
+(R14); the general path now serves it. Every other use is `unsupported`; a
+malformed value fails the batch.
 
 Every successful Emuella decode response records
 `diagnostics.decode_output`: the access, the SHA-256 of the decoded output, the
@@ -230,10 +232,9 @@ region or reduction, or a lossy `ht` decode of the whole image, a region or a
 reduction, optionally with `planar_component`. It refuses any other case before
 it writes. The worker checks the input as a batch does (codestream
 validation, the declared geometry and the coding), then decodes the request
-through `SourceDecoder`, which serves every request on the general
-Part 1 path alone and never through a profile-scoped route, and checks the
-declared output geometry. It also runs the routed `decode` or `decode_partial`
-of the same request, whose output is compared and discarded. It then creates
+through `SourceDecoder`, which serves every request on the general Part 1 path
+alone, and checks the declared output geometry. It also runs the routed
+`decode` or `decode_partial` of the same request, whose output is compared and discarded. It then creates
 `NEW_REFERENCE` exclusively, leaving any existing path untouched, writes the
 general path's output and prints one JSON summary: the reference's SHA-256 and
 size, the general path, the route that the routed call took and whether its
@@ -339,9 +340,10 @@ equivalent `decode` or window `decode_partial`, not of the access itself.
 For `decode_into_planar`, a diagnostic request also repeats the planar decode
 once through `decode_into_with_workspace` with a fresh workspace, outside
 timing, checks its digest against `decode_output`, and records
-`decode_into_workspace_retained_bytes`. Only the direct selective component
-route uses that workspace, so a non-zero value shows that the request reached
-R12. The facade exposes no plan memory, planned parallelism or
+`decode_into_workspace_retained_bytes`. Only a component request decoded on
+the general Part 1 path uses that workspace, so a non-zero value shows that the
+request took it; before codec `2d528c3` it showed that the request reached R12.
+The facade exposes no plan memory, planned parallelism or
 preparation phase timings, so these are no longer recorded. Unsupported diagnostic routes include
 `diagnostics.unsupported_reason` while retaining the independently valid headline
 measurements. If preparation succeeds but diagnostic execution is unsupported,

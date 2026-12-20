@@ -83,10 +83,10 @@ transformation, through `general-part1`, not R20: on RGB8 and RGB16, reduction
 1 or 2, whole image or with the endpoint's region, took `general-part1`, while
 PAN16 and MS16 took `part1-selective`. An endpoint that R20 does not serve at
 the baseline could not show its retirement. The first child generated for this
-register, `…/engine-route-p4-partial-references-v1`, holds that RGB8 reduced
-reference and the same region reference; the register does not read it, and
-it stays in place because removing materialised data needs its own
-authority.
+register, `…/engine-route-p4-partial-references-v1`, held that RGB8 reduced
+reference and the same region reference. The register never read it, and it
+was deleted on 2026-12-16 under the engine-route consolidation plan's settled
+decision 24, the owner's authority for removing that materialised data.
 
 `source_window_walk` matches the GDAL plugin's default mode, which prepares
 each block read with `prepare_part1_decode_from_source`; `indexed_window_walk`
@@ -207,9 +207,10 @@ window. With the runner's harness margins, 100 ms for each of the 720
 processes and 60 s for the session, the worst case is 6,612 seconds, so the
 runner admits it; the twelve-endpoint register's 14-second timeout would not
 admit eighteen endpoints. In the confirmation that register governed, the
-slowest batch took 3.9 seconds. The slowest batch of the six new endpoints
-took 2.3 seconds in a trial at codec `a143253`. The runner stops the harness at the window's end, on SIGTERM
-or once the output exceeds the 2 GiB evidence cap, which it measures every
+longest batch took 3.88 seconds against its 14-second timeout. The slowest
+batch of the six new endpoints took 2.3 seconds in a trial at codec
+`a143253`. The runner stops the harness at the window's end, on SIGTERM or
+once the output exceeds the 2 GiB evidence cap, which it measures every
 second during the run.
 
 ## Running a confirmation
@@ -226,7 +227,9 @@ python3 scripts/retirement_register.py verify OUT/run
 
 `generate` is needed once for each artefacts root. `WORKER_BUILD` is a
 `build-workers.py` output for codec `a143253`; the command refuses an existing
-child and fails if a generated file differs from its frozen identity.
+child and fails if a generated file differs from its frozen identity. A
+`generate` that fails part-way deletes nothing: its child stays, with
+whatever it holds, for manual inspection, and a later `generate` refuses it.
 `declare` refuses any store file whose digest differs from the frozen
 identity. `verify` checks that the retained run froze exactly this register.
 Publish only identities, dimensions, error figures, verdicts, routes, times

@@ -331,6 +331,34 @@ def digests(run, case_id):
     return found or None
 
 
+def headline_verified_differences(runs, endpoints):
+    """Each endpoint whose sides report different `headline_verified` values.
+
+    A side's values are the distinct `diagnostics.decode_output.headline_verified`
+    values of its batches that carry a decode output record, an absent value
+    as None, in a fixed order. An endpoint is listed only when both sides carry
+    such a record and their values differ: one side's headline `decode`
+    succeeded where the other's was refused, which the bit-identity receipt of
+    the measured outputs does not show. This is reported for the caller's
+    retirement test and decides no disposition.
+    """
+    found = {}
+    for endpoint in endpoints:
+        sides = {}
+        for side, run in zip(SIDES, runs):
+            values = []
+            for batch in run["batches"]:
+                record = ((batch.get("response") or {}).get("diagnostics") or {}) \
+                    .get("decode_output")
+                if batch["case_id"] == endpoint and isinstance(record, dict) \
+                        and record.get("headline_verified") not in values:
+                    values.append(record.get("headline_verified"))
+            sides[side] = sorted(values, key=lambda value: json.dumps(value, sort_keys=True))
+        if all(sides.values()) and sides["baseline"] != sides["candidate"]:
+            found[endpoint] = sides
+    return found
+
+
 def design_receipt(runs, frozen, pairs):
     """'pass' only for the frozen experiment as an unaltered AB/BA fixed-pair sequence."""
     if any(r["experiment"] != frozen for r in runs) or runs[0]["pair_id"] is None \
@@ -392,6 +420,8 @@ def assess(output, execution=None):
         return finish("blocked", "the harness did not complete a paired comparison")
     result["comparison"] = comparison
     result["incomplete_batches"] = incomplete_batches(runs)
+    result["headline_verified_differences"] = headline_verified_differences(
+        runs, result["endpoints"])
     frozen_ok = sha256(canonical(protocol["endpoints"])) == register["register_sha256"] \
         and experiment(protocol) == frozen
     receipts = {}
