@@ -82,7 +82,7 @@ potential credentials. These logs and environment values are local build
 evidence and may contain machine paths; do not publish them verbatim.
 
 The default Emuella source is revision
-`9e3490e0239dbd520eba409543cd564d75a6cb3c`. Every operation, diagnostic
+`fcc254a54b9f1ca580c66c44a7a076cd952b7205`. Every operation, diagnostic
 included, uses the explicit public `emuella_j2k` facade and its option builders.
 The codestream crate stays pinned to the same revision for the eight-band
 profile and the classic comparison worker.
