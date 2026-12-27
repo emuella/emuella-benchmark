@@ -9,6 +9,7 @@ publish = false
 [features]
 default = ["emuella", "openjpeg"]
 emuella = ["dep:emuella-j2k", "dep:emuella-j2k-codestream", "dep:emuella-j2k-core", "dep:rayon"]
+general-encode = ["emuella"]
 openjpeg = []
 classic-compare = []
 classic-encode-sampling = ["classic-compare"]

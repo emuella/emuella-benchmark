@@ -221,19 +221,21 @@ pub fn main_worker(run: impl FnOnce(&WorkerRequest) -> Result<WorkerResponse>) {
 }
 
 /// Fixed encoder policies are factual output metadata even without instrumentation.
+pub fn encode_profile(coding: &str, levels: u8, mct: &str) -> serde_json::Value {
+    serde_json::json!({
+        "coding": coding,
+        "decomposition_levels": levels,
+        "multiple_component_transform": mct,
+        "progression_order": "lrcp",
+        "quality_layers": 1,
+        "tiles": 1
+    })
+}
 pub fn record_encode_profile(response: &mut WorkerResponse, coding: &str, levels: u8, mct: &str) {
     if response.applied_case.operation == Operation::Encode {
-        response.diagnostics.insert(
-            "encode_profile".into(),
-            serde_json::json!({
-                "coding": coding,
-                "decomposition_levels": levels,
-                "multiple_component_transform": mct,
-                "progression_order": "lrcp",
-                "quality_layers": 1,
-                "tiles": 1
-            }),
-        );
+        response
+            .diagnostics
+            .insert("encode_profile".into(), encode_profile(coding, levels, mct));
     }
 }
 

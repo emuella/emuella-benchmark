@@ -1,8 +1,13 @@
 use emuella_benchmark::contract::*;
 use emuella_benchmark_workers::*;
 use emuella_j2k as codec;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
+
+#[cfg(feature = "general-encode")]
+#[path = "emuella/general.rs"]
+mod general;
 
 fn error(e: codec::J2kError) -> String {
     if let codec::J2kError::Unsupported { detail, .. } = &e
@@ -869,6 +874,15 @@ fn source_info(c: &Case) -> Result<codec::ImageInfo> {
     )
     .map_err(error)
 }
+fn source_view<'a>(input: &'a [u8], info: &'a codec::ImageInfo) -> codec::ImageView<'a> {
+    codec::ImageView::Interleaved {
+        info,
+        samples: input,
+        stride_bytes: info.width as usize
+            * usize::from(info.components)
+            * usize::from(info.sample_format.bits_per_sample / 8),
+    }
+}
 fn encode(
     input: &[u8],
     c: &Case,
@@ -877,13 +891,7 @@ fn encode(
     levels: u8,
     rate: f32,
 ) -> Result<Vec<u8>> {
-    let view = codec::ImageView::Interleaved {
-        info,
-        samples: input,
-        stride_bytes: c.image.width as usize
-            * usize::from(c.image.components)
-            * usize::from(c.image.precision / 8),
-    };
+    let view = source_view(input, info);
     match (coding, c.output.lossless) {
         ("ht", true) => codec::encode_htj2k(
             view,
@@ -912,6 +920,73 @@ fn encode(
         ),
     }
     .map_err(error)
+}
+/// Prepare one direct call for both batch sampling and untimed export. Borrowed
+/// input descriptors and general encoder settings live outside every timer.
+fn with_encoder<T>(
+    c: &Case,
+    input: &[u8],
+    use_call: impl FnOnce(&dyn Fn() -> Result<Vec<u8>>, Value) -> Result<T>,
+) -> Result<T> {
+    raw(input, &c.image)?;
+    let info = source_info(c)?;
+    #[cfg(feature = "general-encode")]
+    if c.settings.contains_key("encoder") {
+        return general::with_encoder(c, source_view(input, &info), use_call);
+    }
+    let coding = string(c, "coding", "classic")?;
+    let (levels, rate) = encode_settings(c)?;
+    let mct = if coding == "classic" && c.image.components == 3 {
+        if c.output.lossless {
+            "reversible_colour_transform"
+        } else {
+            "irreversible_colour_transform"
+        }
+    } else {
+        "none"
+    };
+    use_call(
+        &|| encode(input, c, &info, coding, levels, rate),
+        encode_profile(coding, levels, mct),
+    )
+}
+
+/// Export the exact lossless stream without taking a timing sample.
+fn export_encode(c: Case, stream: &std::path::Path) -> Result<Value> {
+    let request = WorkerRequest {
+        schema_version: SCHEMA_VERSION,
+        request_id: c.id.clone(),
+        case: c,
+        protocol: Protocol::default(),
+        diagnostic: false,
+    };
+    let c = &request.case;
+    if c.operation != Operation::Encode
+        || !c.output.lossless
+        || c.reference.is_some()
+        || levels(c, 0)? != 2
+        || (!c.settings.contains_key("encoder") && string(c, "coding", "")? != "classic")
+    {
+        return Err(
+            "export requires a general or classic lossless D2 encode without a reference".into(),
+        );
+    }
+    validate_operation(&request)?;
+    let input = asset(&c.input)?;
+    setup_threads(c)?;
+    with_encoder(c, &input, |encode, profile| {
+        let encoded = encode()?;
+        if decode(&encoded, c)? != input {
+            return Err("encoded stream does not decode to its source".into());
+        }
+        write_new(stream, &encoded)?;
+        Ok(json!({
+            "sha256": sha256(&encoded),
+            "bytes": encoded.len(),
+            "source_exact": true,
+            "encode_profile": profile,
+        }))
+    })
 }
 /// Write the HT codestream of one `ht` encode case at `stream`, and describe it.
 ///
@@ -977,18 +1052,11 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| e.to_string())
 }
-fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
-    if export.is_some()
-        && (r.case.operation != Operation::Encode
-            || !r.case.output.lossless
-            || r.case.settings.get("coding") != Some(&serde_json::json!("classic"))
-            || r.case.settings.get("decomposition_levels") != Some(&serde_json::json!(2))
-            || r.case.threads != 1
-            || r.protocol.warmup != 0
-            || r.protocol.samples_per_batch != 1
-            || r.diagnostic)
-    {
-        return Err("export requires one classic lossless D2 single-thread encode, without warmup or diagnostics".into());
+fn validate_operation(r: &WorkerRequest) -> Result<(Access, Option<u32>, &str)> {
+    #[cfg(feature = "general-encode")]
+    if r.case.settings.contains_key("encoder") {
+        general::validate_request(r)?;
+        return Ok((Access::Decode, None, string(&r.case, "coding", "")?));
     }
     validate(
         r,
@@ -1020,43 +1088,64 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
     if c.output.lossless && c.settings.contains_key("target_bpp") {
         return Err("unsupported lossless target_bpp".into());
     }
-    let (levels, rate) = encode_settings(c)?;
-    let input = asset(&c.input)?;
-    if c.operation == Operation::Decode {
-        check_decode_input(&input, c, coding)?;
-    }
+    Ok((access, window, coding))
+}
+fn setup_threads(c: &Case) -> Result<()> {
     // Each batch is a fresh process with one request. The process-global pool
     // carries the thread budget and this ordinary thread issues every codec
     // call, so the codec's parallel paths are not behind a nested-pool guard.
     rayon::ThreadPoolBuilder::new()
         .num_threads(usize::from(c.threads))
         .build_global()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResponse> {
+    if export.is_some()
+        && (r.case.operation != Operation::Encode
+            || !r.case.output.lossless
+            || r.case.settings.contains_key("encoder")
+            || r.case.settings.get("coding") != Some(&serde_json::json!("classic"))
+            || r.case.settings.get("decomposition_levels") != Some(&serde_json::json!(2))
+            || r.case.threads != 1
+            || r.protocol.warmup != 0
+            || r.protocol.samples_per_batch != 1
+            || r.diagnostic)
+    {
+        return Err("export requires one classic lossless D2 single-thread encode, without warmup or diagnostics".into());
+    }
+    let (access, window, coding) = validate_operation(r)?;
+    let c = &r.case;
+    let input = asset(&c.input)?;
+    if c.operation == Operation::Decode {
+        check_decode_input(&input, c, coding)?;
+    }
+    setup_threads(c)?;
     let execution_context = serde_json::json!({
         "kind": "direct_global",
         "global_threads": rayon::current_num_threads(),
         "caller_in_rayon_pool": rayon::current_thread_index().is_some(),
     });
-    let info = source_info(c)?;
-    if c.operation == Operation::Encode {
-        raw(&input, &c.image)?;
-    }
-    let encode = || encode(&input, c, &info, coding, levels, rate);
+    let mut encode_profile = None;
+    let mut diagnostic_stream = None;
     let mut digests = vec![];
     let mut result = {
         if c.operation == Operation::Encode {
-            run_samples(r, encode, |stream| {
-                let len = stream.len() as u64;
-                if let Some(path) = export {
-                    use std::io::Write;
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)
-                        .map_err(|e| e.to_string())?;
-                    file.write_all(&stream).map_err(|e| e.to_string())?;
+            with_encoder(c, &input, |encode, profile| {
+                encode_profile = Some(profile);
+                let result = run_samples(r, encode, |stream| {
+                    digests.push(sha256(&stream));
+                    if let Some(path) = export {
+                        write_new(path, &stream)?;
+                    }
+                    Ok((
+                        raw(&decode(&stream, c)?, &c.output.image)?,
+                        stream.len() as u64,
+                    ))
+                })?;
+                if r.diagnostic {
+                    diagnostic_stream = Some(encode()?);
                 }
-                Ok((raw(&decode(&stream, c)?, &c.output.image)?, len))
+                Ok(result)
             })
         } else {
             let record = |bytes: Vec<u8>| {
@@ -1105,14 +1194,12 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             }
         }
     }?;
+    let digest = digests.first().ok_or("no verified output")?;
+    if digests.iter().any(|other| other != digest) {
+        return Err("output changed between samples".into());
+    }
     // Peak RSS was observed above; the headline cross-check below is outside it.
     let decode_output = if c.operation == Operation::Decode {
-        let Some(digest) = digests.first().cloned() else {
-            return Err("decode produced no verified output".into());
-        };
-        if digests.iter().any(|other| *other != digest) {
-            return Err("decoded output changed between samples".into());
-        }
         let mut record = serde_json::json!({
             "access": access.name(),
             "sha256": digest,
@@ -1121,7 +1208,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         });
         if access != Access::Decode {
             match decode(&input, c) {
-                Ok(headline) if sha256(&headline) == digest => {}
+                Ok(headline) if sha256(&headline) == *digest => {}
                 Ok(_) => {
                     return Err(format!(
                         "{} output differs from headline decode",
@@ -1143,11 +1230,7 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
         None
     };
     if r.diagnostic {
-        let stream = if c.operation == Operation::Encode {
-            encode()?
-        } else {
-            input
-        };
+        let stream = diagnostic_stream.unwrap_or(input);
         if let Some(record) = &decode_output
             && record.get("headline_refusal").is_none()
         {
@@ -1247,16 +1330,13 @@ fn run(r: &WorkerRequest, export: Option<&std::path::Path>) -> Result<WorkerResp
             .diagnostics
             .insert("observations".into(), serde_json::json!(observations));
     }
-    let mct = if coding == "classic" && c.image.components == 3 {
-        if c.output.lossless {
-            "reversible_colour_transform"
-        } else {
-            "irreversible_colour_transform"
-        }
-    } else {
-        "none"
-    };
-    record_encode_profile(&mut result, coding, levels, mct);
+    if let Some(profile) = encode_profile {
+        result.diagnostics.insert("encode_profile".into(), profile);
+        result.diagnostics.insert(
+            "encode_output".into(),
+            json!({"sha256": digest, "verified_outputs": digests.len()}),
+        );
+    }
     if let Some(value) = decode_output {
         result.diagnostics.insert("decode_output".into(), value);
     }
@@ -1300,6 +1380,21 @@ fn main() {
             let case = serde_json::from_slice(&std::fs::read(&args[1]).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
             let summary = export_reference(&case, std::path::Path::new(&args[2]))?;
+            println!("{summary}");
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    } else if args.first().is_some_and(|arg| arg == "--export-encode") {
+        let result = (|| -> Result<()> {
+            if args.len() != 3 {
+                return Err("usage: worker --export-encode CASE NEW_CODESTREAM".into());
+            }
+            let case = serde_json::from_slice(&std::fs::read(&args[1]).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let summary = export_encode(case, std::path::Path::new(&args[2]))?;
             println!("{summary}");
             Ok(())
         })();
