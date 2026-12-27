@@ -135,7 +135,7 @@ Actual encoded size and distortion must be compared at every point. Explicit
 is a separate quantisation parameter, never relabelled as a bpp target. Lossless
 rate settings and missing lossy rate settings are rejected.
 
-Encode uses one tile, LRCP and one layer through the selected profiles. Emuella
+The default profiles use one tile, LRCP and one layer. Emuella
 classic RGB automatically applies the reversible colour transform for lossless
 coding and the irreversible colour transform for target-rate coding; its public
 `EncodeOptions` has no MCT toggle. Emuella greyscale and the bounded HT encoder
@@ -153,6 +153,76 @@ non-success responses. Malformed inputs, digest changes, incorrect samples and
 internal execution failures return `failed`. The pinned Emuella facade flattens
 its rate-unattainable errors into three documented error-detail strings; those
 exact strings map to `unattainable_rate`, and no other error is reclassified.
+
+### General lossless encoding
+
+The default pin predates the general encoder. To enable that additional
+operation, build from clean benchmark and codec checkouts with a fresh target
+directory for each arm. For example, the following uses the revision exercised
+by the authored CI controls.
+
+```sh
+python3 scripts/build-workers.py --general-encode \
+  --emuella-source /checkout/emuella-j2k \
+  --emuella-revision a1d6ca6993b8c81100dee5b0d72356776cbc7802 \
+  --output /approved/scratch/general-worker
+```
+
+The helper checks the resolved lock and Cargo's library artefacts against the
+requested checkout, including transitive codec crates. It rejects non-local,
+duplicate, missing, mixed or cached codec libraries and unexpected features.
+The facade, core, codestream and transform require `parallel`. Only those four
+follow the optional SIMD switch. The HT crate's `std` support always enables
+accelerator SIMD. The sidecar adds `benchmark` (revision and tree),
+`resolved_emuella_manifests`, `emuella_worker_sha256` and
+`emuella_libraries_sha256`. Check the compiler commands, configuration and
+environment separately when qualifying build equivalence.
+
+Use this worker's usual JSON definition with `pair`. Set the case's `threads`
+to the requested budget, 1 to 64, and supply every field of `settings`.
+
+```json
+{
+  "encoder": "general", "coding": "classic", "decomposition_levels": 2,
+  "mct": true, "tile_width": 2048, "tile_height": 2048,
+  "guard_bits": 2, "bypass": false
+}
+```
+
+The input is native packed grey or RGB U8 or U16_LE without a separate
+reference. Both image and tile grid start at zero. Use positive tile dimensions
+and set `mct` to false for greyscale. RGB admits either setting. Classic takes
+two guard bits and either no style or selective bypass alone. For HT cleanup
+use `"coding": "ht"`, three guard bits and `"bypass": false`. All cases use
+reversible 5/3 without quantisation, unit sampling, 64 × 64 code-blocks,
+precinct exponents 15, LRCP, one complete layer and one tile-part per tile.
+The profile is unrestricted, without overrides, optional markers or extensions.
+
+The ordinary caller prepares borrowed components and passes the explicit
+budget through `GeneralEncodeControl::with_max_threads`. Timing surrounds
+`encode_general_with`, including its own scoped threads, joins and complete
+stream construction. The Rayon pool is still sized for the verification
+decode. `diagnostics.encode_profile` reports the public operation, maximum
+threads and coding choices. The budget alone establishes no actual parallelism.
+Omit `encoder` and all general-only settings to keep using the bounded APIs.
+Workers built without the feature reject the new settings.
+
+### Complete Emuella codestreams
+
+Every successful Emuella encode batch records the complete stream SHA-256
+and number of verified outputs in `diagnostics.encode_output.sha256` and
+`verified_outputs`. Digests must agree across all warm-ups and samples.
+Hashing and native verification decode occur outside timing. Compare these
+receipts across builds separately from the timing verdict.
+
+`emuella-worker --export-encode CASE NEW_CODESTREAM` runs a single **untimed**
+general or bounded classic lossless D2 encode with the case's thread budget.
+Supply an encode case without a reference. The worker verifies the input
+digest and exact native reconstruction before creating the stream exclusively.
+It prints a JSON object with `sha256`, `bytes`, `source_exact` and
+`encode_profile`. Use the stream with independent readers or as a fixed input
+to both arms of a decode comparison. The earlier `--export-lossless` interface
+remains restricted to its single-thread bounded batch.
 
 ### Emuella decode accesses
 

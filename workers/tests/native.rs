@@ -85,6 +85,232 @@ fn invoke(binary: &str, dir: &std::path::Path, case: Case, diagnostic: bool) -> 
     emuella_benchmark::runner::validate_response(&request, &response).unwrap();
     response
 }
+
+/// Exercise both interfaces on the same authored source, including the warm-up.
+fn verified_export(dir: &std::path::Path, c: &Case) -> Vec<u8> {
+    let binary = env!("CARGO_BIN_EXE_emuella-worker");
+    let request = dir.join("case.json");
+    let stream = dir.join("stream.j2k");
+    fs::write(&request, serde_json::to_vec(c).unwrap()).unwrap();
+    let export = || {
+        Command::new(binary)
+            .arg("--export-encode")
+            .arg(&request)
+            .arg(&stream)
+            .output()
+            .unwrap()
+    };
+    let result = export();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let bytes = fs::read(&stream).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(summary["sha256"], digest);
+    assert_eq!(summary["bytes"], bytes.len());
+    assert_eq!(summary["source_exact"], true);
+    assert!(summary.get("samples_ns").is_none());
+    assert!(!export().status.success());
+    assert_eq!(fs::read(&stream).unwrap(), bytes);
+    let response = invoke(binary, dir, c.clone(), false);
+    assert_eq!(response.status, WorkerStatus::Ok, "{:?}", response.message);
+    assert!(response.correctness.unwrap().exact);
+    assert_eq!(response.samples_ns.len(), 2);
+    assert_eq!(response.output_bytes, Some(bytes.len() as u64));
+    assert_eq!(
+        response.diagnostics["encode_profile"],
+        summary["encode_profile"]
+    );
+    assert_eq!(
+        response.diagnostics["encode_output"],
+        serde_json::json!({
+            "sha256":digest, "verified_outputs":3,
+        })
+    );
+    assert_eq!(
+        response.diagnostics["execution_context"],
+        serde_json::json!({
+            "kind":"direct_global", "global_threads":c.threads, "caller_in_rayon_pool":false,
+        })
+    );
+    if c.settings.contains_key("encoder") {
+        let profile = &summary["encode_profile"];
+        assert_eq!(profile["operation"], "encode_general_with");
+        assert_eq!(profile["max_threads"], c.threads);
+        assert_eq!(
+            profile["tiles"],
+            emuella_j2k_codestream::parse(&bytes).unwrap().tiles.len()
+        );
+    }
+    bytes
+}
+
+#[test]
+fn bounded_lossless_export_and_sample_digests_match() {
+    for (components, precision) in [(3, 8), (1, 16)] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = case(dir.path(), components, precision);
+        verified_export(dir.path(), &c);
+    }
+}
+
+fn general_case(dir: &std::path::Path, components: u16, precision: u8) -> Case {
+    let mut c = case(dir, components, precision);
+    c.settings.extend(BTreeMap::from([
+        ("encoder".to_owned(), serde_json::json!("general")),
+        ("mct".to_owned(), serde_json::json!(components == 3)),
+        ("tile_width".to_owned(), serde_json::json!(33)),
+        ("tile_height".to_owned(), serde_json::json!(29)),
+        ("guard_bits".to_owned(), serde_json::json!(2)),
+        ("bypass".to_owned(), serde_json::json!(false)),
+    ]));
+    c
+}
+
+#[test]
+fn general_settings_never_fall_back_to_bounded_encoding() {
+    let binary = env!("CARGO_BIN_EXE_emuella-worker");
+    let dir = tempfile::tempdir().unwrap();
+    let c = general_case(dir.path(), 3, 8);
+    let reject = |c| {
+        let response = invoke(binary, dir.path(), c, false);
+        assert_eq!(
+            response.status,
+            WorkerStatus::Unsupported,
+            "{:?}",
+            response.message
+        );
+        assert!(response.samples_ns.is_empty());
+    };
+    if !cfg!(feature = "general-encode") {
+        reject(c.clone());
+    }
+    for key in c.settings.keys() {
+        let mut missing = c.clone();
+        missing.settings.remove(key);
+        reject(missing);
+    }
+    for (key, value) in [
+        ("encoder", serde_json::json!("other")),
+        ("decomposition_levels", serde_json::json!(1)),
+        ("mct", serde_json::json!(1)),
+        ("guard_bits", serde_json::json!(3)),
+        ("tile_width", serde_json::json!(0)),
+        ("tile_height", serde_json::json!(-1)),
+        ("bypass", serde_json::json!("false")),
+        ("target_bpp", serde_json::json!(1)),
+    ] {
+        let mut invalid = c.clone();
+        invalid.settings.insert(key.into(), value);
+        reject(invalid);
+    }
+    let mut invalid = c.clone();
+    invalid.threads = 65;
+    reject(invalid);
+    let mut invalid = c.clone();
+    invalid
+        .settings
+        .insert("coding".into(), serde_json::json!("ht"));
+    invalid
+        .settings
+        .insert("guard_bits".into(), serde_json::json!(3));
+    invalid
+        .settings
+        .insert("bypass".into(), serde_json::json!(true));
+    reject(invalid);
+    let mut invalid = general_case(dir.path(), 1, 8);
+    invalid
+        .settings
+        .insert("mct".into(), serde_json::json!(true));
+    reject(invalid);
+}
+
+#[cfg(feature = "general-encode")]
+#[test]
+fn general_lossless_exports_signal_the_requested_profile() {
+    use emuella_j2k_codestream::{Marker, ProgressionOrder, WaveletTransform, parse};
+    use serde_json::json;
+    let mut streams = vec![];
+    for (components, precision, mct, tiled, ht, bypass) in [
+        (3, 8, true, false, false, false),
+        (3, 8, false, false, false, false),
+        (3, 8, true, true, false, false),
+        (3, 8, true, false, false, true),
+        (1, 16, false, false, false, false),
+        (1, 8, false, false, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = general_case(dir.path(), components, precision);
+        let (width, height) = if tiled { (17, 15) } else { (33, 29) };
+        let guard = if ht { 3 } else { 2 };
+        c.settings.insert("mct".into(), json!(mct));
+        c.settings.insert("tile_width".into(), json!(width));
+        c.settings.insert("tile_height".into(), json!(height));
+        c.settings.insert("bypass".into(), json!(bypass));
+        c.settings.insert("guard_bits".into(), json!(guard));
+        if ht {
+            c.settings.insert("coding".into(), json!("ht"));
+        }
+        let bytes = verified_export(dir.path(), &c);
+        let parsed = parse(&bytes).unwrap();
+        let siz = &parsed.siz;
+        assert_eq!((parsed.image_width(), parsed.image_height()), (33, 29));
+        assert_eq!(
+            (
+                siz.image_origin_x,
+                siz.image_origin_y,
+                siz.tile_origin_x,
+                siz.tile_origin_y
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!((siz.tile_width, siz.tile_height), (width, height));
+        assert_eq!(siz.component_count(), components);
+        assert!(siz.components.iter().all(|v| !v.signed
+            && v.bits_per_sample == precision
+            && v.horizontal_separation == 1
+            && v.vertical_separation == 1));
+        assert_eq!(parsed.tiles.len(), if tiled { 4 } else { 1 });
+        assert!(
+            parsed
+                .tiles
+                .iter()
+                .enumerate()
+                .all(|(i, t)| t.tile_index as usize == i
+                    && t.tile_part_index == 0
+                    && t.tile_part_count == Some(1))
+        );
+        let cod = parsed.uniform_effective_coding_style().unwrap();
+        assert_eq!(cod.multiple_component_transform, mct);
+        assert_eq!(cod.transform, WaveletTransform::Reversible53);
+        assert_eq!((cod.layers, cod.decomposition_levels), (1, 2));
+        assert_eq!(cod.progression_order, ProgressionOrder::Lrcp);
+        assert_eq!(
+            (
+                cod.code_block_width_exponent,
+                cod.code_block_height_exponent
+            ),
+            (6, 6)
+        );
+        assert!(!cod.precincts_declared && !cod.sop_markers && !cod.eph_markers);
+        assert_eq!(cod.code_block_style, if ht { 64 } else { u8::from(bypass) });
+        assert_eq!(parsed.capability.is_some(), ht);
+        assert!(parsed.markers.iter().any(|m| m.marker == Marker::Qcd));
+        for marker in &parsed.markers {
+            let value = match marker.marker {
+                Marker::Qcd => marker.data_offset,
+                Marker::Qcc => marker.data_offset + 1,
+                _ => continue,
+            };
+            assert_eq!(bytes[value], guard << 5);
+        }
+        streams.push(bytes);
+    }
+    assert_ne!(streams[0], streams[1]); // RGB with and without the component transform.
+}
 #[test]
 fn lossless_native_matrix_verifies_every_measured_output() {
     for binary in [

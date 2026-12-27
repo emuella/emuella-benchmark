@@ -175,6 +175,52 @@ class WorkerBuildTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "did not report a successful completed build"):
                     module.build_workers(["cargo", "build"], root, {}, root)
 
+    def test_general_encoder_requires_an_explicit_local_checkout_and_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "build"
+            for args in ([], ["--emuella-source", directory], ["--emuella-revision", module.PIN]):
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), \
+                        patch("sys.argv", ["build-workers", "--output", str(dest), "--general-encode", *args]), \
+                        self.assertRaises(SystemExit):
+                    module.main()
+                self.assertFalse(dest.exists())
+
+    def test_general_encoder_checks_every_compiled_codec_source_and_feature(self):
+        source = ROOT / "authored-codec"
+        names = ["emuella-j2k", "emuella-j2k-core", "emuella-j2k-codestream",
+                 "emuella-j2k-transform", "emuella-j2k-accel"]
+        lock = "".join(f'[[package]]\nname="{name}"\nversion="0.1.0"\n' for name in names)
+        worker = {"features": ["default", "emuella", "openjpeg", "general-encode"], "fresh": False}
+        events = []
+        for name in names:
+            crate = source / "crates" / name
+            events.append({
+                "target": {"name": name.replace("-", "_"), "kind": ["lib"],
+                           "src_path": str(crate / "src/lib.rs")},
+                "package_id": "path+" + crate.as_uri() + "#0.1.0",
+                "manifest_path": str(crate / "Cargo.toml"), "fresh": False,
+                "features": ["std", "simd" if name == "emuella-j2k-accel" else "parallel"],
+            })
+        check = module.verify_general_build
+        self.assertEqual(set(check(source, lock, events, worker, False)), set(names))
+        for patch_event in (
+            {"package_id": "git+https://example.invalid/codec#old"},
+            {"manifest_path": str(ROOT / "mixed/Cargo.toml")},
+            {"target": dict(events[3]["target"], src_path=str(ROOT / "mixed/src/lib.rs"))},
+            {"fresh": True}, {"features": ["std"]}, {"features": ["std", "parallel", "simd"]},
+            {"features": ["std", "parallel", "classic-execution-diagnostics"]},
+        ):
+            with self.subTest(patch_event=patch_event), self.assertRaises(ValueError):
+                changed = [*events[:3], events[3] | patch_event, events[4]]
+                check(source, lock, changed, worker, False)
+        for changed in (events[:-1], [*events, events[3]]):
+            with self.assertRaises(ValueError):
+                check(source, lock, changed, worker, False)
+        with self.assertRaises(ValueError):
+            check(source, lock + 'source="git+https://example.invalid/codec#old"\n', events, worker, False)
+        with self.assertRaises(ValueError):
+            check(source, lock, events, dict(worker, features=["default", "emuella", "openjpeg"]), False)
+
 
 if __name__ == "__main__":
     unittest.main()
