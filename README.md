@@ -61,6 +61,7 @@ pixel payloads or secrets.
 [Protocol](docs/protocol.md) defines the JSON fields and measurement contract.
 [Comparison methodology](docs/comparisons.md) explains uncertainty and verdicts.
 [Multi-run series](docs/series.md) describes factual rate/distortion and progress extracts.
+[Vertical wavelet probe](docs/wavelet-probe.md) exercises 8-bit and 12-bit synthetic profiles in a separate Linux executable.
 [Controlled measurement stability](docs/measurement-stability.md) supplies an opt-in, reservation-gated identical-binary protocol.
 [Balanced production A/A results](docs/balanced-measurement-stability-results.md) retain the completed twelve-session precision finding and its limits.
 [Corpus integration](docs/corpus.md) describes runtime catalogue identities.
