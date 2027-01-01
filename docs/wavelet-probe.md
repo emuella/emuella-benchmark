@@ -127,3 +127,6 @@ destruction, plane concatenation, verification and export are outside the
 timer. The `open` verification decode also follows the memory snapshots.
 Discard no failed calls. The caller owns study design, resource limits,
 isolation, retention of failures, output hashes and statistical comparison.
+
+For matched single-thread decodes on selected streams, see the
+[installed OpenJPEG and OpenJPH adapters](wavelet-external.md).
