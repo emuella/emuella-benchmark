@@ -72,16 +72,23 @@ class ExternalTests(unittest.TestCase):
         grey = bytes((i + i // 256 * 7) % 256 for i in range(256 ** 2))
         image = self.root / 'grey.pgm'
         image.write_bytes(b'P5\n256 256\n255\n' + grey)
-        single = self.root / 'single.j2k'
-        encode('opj_compress', '-i', image, '-o', single)
+        tiled = self.root / 'tiled.j2k'
+        encode('opj_compress', '-i', image, '-o', tiled, '-GuardBits', '3', '-t', '64,64')
         full = self.root / 'full'
         full.write_bytes(grey)
-        self.invoke('A', 'whole', single, full)
+        self.invoke('A', 'whole', tiled, full)
+        single = self.root / 'single.j2k'
+        encode('opj_compress', '-i', image, '-o', single, '-GuardBits', '3')
+        self.invoke('A', 'whole', single, full, success=False)
+        divided = self.root / 'divided.j2k'
+        encode('opj_compress', '-i', image, '-o', divided, '-GuardBits', '3',
+               '-t', '64,64', '-n', '4', '-TP', 'R')
+        self.invoke('A', 'whole', divided, full, success=False)
         with patch.dict(os.environ, OPJ_NUM_THREADS='8'):
-            self.invoke('A', 'whole', single, full, success=False)
+            self.invoke('A', 'whole', tiled, full, success=False)
         crop = self.root / 'crop'
         crop.write_bytes(b''.join(grey[y * 256 + 96:y * 256 + 160] for y in range(96, 160)))
-        self.invoke('A', 'centre', single, crop)
+        self.invoke('A', 'centre', tiled, crop)
         corner = self.root / 'corner'
         corner.write_bytes(b''.join(grey[y * 256:y * 256 + 128] for y in range(128)))
         for name, flags in [('M', ['-TLM']), ('N', [])]:
@@ -101,7 +108,11 @@ class ExternalTests(unittest.TestCase):
         raw = self.root / 'twelve.rawl'
         raw.write_bytes(pixels)
         stream = self.root / 'twelve.j2k'
-        encode('opj_compress', '-i', raw, '-o', stream, '-F', '256,256,1,12,u')
+        settings = ['-F', '256,256,1,12,u', '-GuardBits', '3']
+        encode('opj_compress', '-i', raw, '-o', stream, *settings, '-t', '64,64')
+        single = self.root / 'single-twelve.j2k'
+        encode('opj_compress', '-i', raw, '-o', single, *settings)
+        self.invoke('B', 'whole', single, raw, success=False)
         self.invoke('B', 'whole', stream, raw)
         self.invoke('A', 'whole', stream, raw, success=False)
         yuv = self.root / 'twelve.yuv'

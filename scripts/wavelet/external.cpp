@@ -26,7 +26,7 @@ static void require(bool ok, const char *message) {
 }
 
 struct Request {
-    unsigned side, tile, bits, components;
+    unsigned side, tile, bits, components, first_tile_parts;
     bool ht, tlm;
     unsigned quantisation;
     unsigned offset, width;
@@ -36,7 +36,8 @@ static Request request(Name engine, Name profile, Name operation) {
     bool ht = profile == "H" || profile == "L" || profile == "V";
     bool many = profile == "M" || profile == "N";
     bool rgb = profile == "R";
-    bool classic = many || rgb || profile == "A" || profile == "B";
+    bool grid = profile == "A" || profile == "B";
+    bool classic = many || rgb || grid;
     require((ht && engine == "openjph") || (classic && engine == "openjpeg"),
             "unsupported engine/profile");
 #ifdef WAVELET_TINY_TEST
@@ -54,7 +55,9 @@ static Request request(Name engine, Name profile, Name operation) {
     } else {
         require(operation == "whole", "unsupported operation");
     }
-    return {side, many ? 128 : rgb ? side / 2 : side, bits, rgb ? 3u : 1u,
+    unsigned tile = grid ? side / 4 : many ? 128 : rgb ? side / 2 : side;
+    unsigned parts = grid ? 1 : many ? 4 : 0;
+    return {side, tile, bits, rgb ? 3u : 1u, parts,
             ht, profile == "M", profile == "L" ? 1u : profile == "V" ? 2u : 0u,
             offset, width};
 }
@@ -82,9 +85,9 @@ static void check_stream(const Bytes &data, const Request &r) {
     }
     require(qcd, "missing QCD");
     require(tlm == r.tlm, "unexpected TLM presence");
-    if (r.tile != r.side && r.components == 1) {
+    if (r.first_tile_parts) {
         require(data.size() - i >= 12 && data[i + 2] == 0 && data[i + 3] == 10 &&
-                data[i + 11] == 4, "expected four declared parts in the first tile");
+                data[i + 11] == r.first_tile_parts, "unexpected first tile part count");
     }
 }
 

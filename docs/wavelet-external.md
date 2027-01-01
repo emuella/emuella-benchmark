@@ -42,11 +42,13 @@ propagates that failure. Keep it separate from V and use the same V stream
 for both decoders. Compare lossy reconstructions before measuring and
 record any differences. Verify each decoder against its own frozen output.
 
+A and B use a four-by-four grid of 1024-square tiles with one part per
+tile. A single tile is a different workload and fails admission.
 The OpenJPEG area API requests the central 512-square crop for `centre`
 and the top-left 128-square tile for `once`. Both include opening the codec.
 The caller owns the full tile-part inventory and stream selection. The
 worker checks main-header TLM presence and quantisation, the first tile's
-declared part count on M/N, image and tile geometry and component format.
+declared part count on A/B and M/N, image and tile geometry and component format.
 It rejects other engines, settings and thread counts. OpenJPEG uses its
 single calling thread by default. The worker refuses `OPJ_NUM_THREADS`.
 OpenJPH has no thread setting in this API.
@@ -66,7 +68,8 @@ Retain all failed calls separately.
 
 The opt-in checks also need `opj_compress`, `ojph_compress` and `ojph_expand`.
 They build a separate `external-test` for 256-square authored inputs and
-64-square centre crops, with the normal 128-square corner. They check
+64-square centre crops, with the normal 128-square corner. A and B keep
+the four-by-four grid using 64-square tiles. These checks cover
 packing, independent crops, TLM, rejection paths and lossy agreement with
 the installed OpenJPH application's PGM output. These checks supply no
 performance evidence.
